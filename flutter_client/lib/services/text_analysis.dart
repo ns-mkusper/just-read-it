@@ -26,6 +26,7 @@ class WordCue {
     required this.start,
     required this.end,
     this.chunkIndex = 0,
+    this.hasSourceTiming = false,
     Duration? localStart,
     Duration? localEnd,
   })  : localStart = localStart ?? start,
@@ -37,6 +38,9 @@ class WordCue {
   final int chunkIndex;
   final Duration localStart;
   final Duration localEnd;
+
+  /// Whether the start came from synthesis rather than an estimate.
+  final bool hasSourceTiming;
 
   bool contains(Duration position) {
     return position >= start && position < end;
@@ -57,12 +61,14 @@ class SpokenWordTiming {
   final Duration end;
 }
 
-/// Replaces estimated chunk cues only when all displayed words can be mapped
-/// to ordered timings from the same synthesized audio.
+/// Replaces estimated cues with ordered timings from the synthesized audio.
+/// With [allowPartial], missing starts are interpolated between source anchors
+/// and chunk boundaries; those starts remain estimates.
 List<WordCue> alignChunkWordCues({
   required List<WordCue> cues,
   required List<String> chunks,
   required List<List<SpokenWordTiming>> timings,
+  bool allowPartial = false,
 }) {
   final result = List<WordCue>.of(cues);
   final cuesByChunk = <int, List<WordCue>>{};
@@ -75,19 +81,92 @@ List<WordCue> alignChunkWordCues({
     final chunkCues = cuesByChunk[chunkIndex] ?? const <WordCue>[];
     final boundaries = computeWordBoundaries(chunks[chunkIndex]);
     if (chunkCues.isEmpty || chunkCues.length != boundaries.length) continue;
-    final starts = <Duration>[];
-    for (final boundary in boundaries) {
-      final matches = timings[chunkIndex].where((timing) =>
-          timing.textStart < boundary.end && timing.textEnd > boundary.start);
-      if (matches.isEmpty) break;
-      starts.add(matches.first.start);
-    }
-    if (starts.length != boundaries.length) continue;
+    final starts = List<Duration?>.filled(boundaries.length, null);
     var valid = true;
+    if (allowPartial) {
+      for (final timing in timings[chunkIndex]) {
+        if (timing.textStart < 0 ||
+            timing.textEnd <= timing.textStart ||
+            timing.textEnd > chunks[chunkIndex].length ||
+            timing.end <= timing.start ||
+            timing.end > chunkCues.last.localEnd) {
+          valid = false;
+          break;
+        }
+        final matches = <int>[
+          for (var i = 0; i < boundaries.length; i++)
+            if (timing.textStart < boundaries[i].end &&
+                timing.textEnd > boundaries[i].start)
+              i,
+        ];
+        if (matches.length != 1 || starts[matches.single] != null) {
+          valid = false;
+          break;
+        }
+        starts[matches.single] = timing.start;
+      }
+    } else {
+      for (var i = 0; i < boundaries.length; i++) {
+        final boundary = boundaries[i];
+        final matches = timings[chunkIndex].where((timing) =>
+            timing.textStart < boundary.end && timing.textEnd > boundary.start);
+        if (matches.isEmpty) break;
+        starts[i] = matches.first.start;
+      }
+    }
+    if (!valid ||
+        starts.every((start) => start == null) ||
+        (!allowPartial && starts.any((start) => start == null))) {
+      continue;
+    }
+    final sourceStarts = starts.map((start) => start != null).toList();
+    Duration? lastAnchor;
+    for (final start in starts) {
+      if (start == null) continue;
+      if (start < Duration.zero ||
+          start >= chunkCues.last.localEnd ||
+          (lastAnchor != null && start <= lastAnchor)) {
+        valid = false;
+        break;
+      }
+      lastAnchor = start;
+    }
+    if (!valid) continue;
+
+    // Fill each run between anchors. Before the first anchor, start at zero;
+    // after the last one, use the chunk end as the right-hand boundary.
+    var leftIndex = -1;
+    var leftMicros = 0;
+    for (var rightIndex = 0; rightIndex <= starts.length; rightIndex++) {
+      if (rightIndex < starts.length && starts[rightIndex] == null) continue;
+      final rightMicros = rightIndex == starts.length
+          ? chunkCues.last.localEnd.inMicroseconds
+          : starts[rightIndex]!.inMicroseconds;
+      final firstMissing = leftIndex + 1;
+      final missing = rightIndex - firstMissing;
+      if (missing > 0) {
+        final intervals = leftIndex < 0 ? missing : missing + 1;
+        final available = rightMicros - leftMicros;
+        if (available < intervals) {
+          valid = false;
+          break;
+        }
+        for (var j = 0; j < missing; j++) {
+          final step = leftIndex < 0 ? j : j + 1;
+          starts[firstMissing + j] = Duration(
+            microseconds: leftMicros + available * step ~/ intervals,
+          );
+        }
+      }
+      leftIndex = rightIndex;
+      leftMicros = rightMicros;
+    }
+    if (!valid) continue;
     for (var i = 0; i < starts.length; i++) {
-      if (starts[i] < Duration.zero ||
-          starts[i] >= chunkCues.last.localEnd ||
-          (i > 0 && starts[i] <= starts[i - 1])) {
+      if (starts[i] == null ||
+          starts[i]! < Duration.zero ||
+          starts[i]! >= chunkCues.last.localEnd ||
+          (i > 0 && starts[i]! <= starts[i - 1]!)) {
         valid = false;
         break;
       }
@@ -97,18 +176,32 @@ List<WordCue> alignChunkWordCues({
     for (var i = 0; i < chunkCues.length; i++) {
       final previous = chunkCues[i];
       final end =
-          i + 1 < starts.length ? starts[i + 1] : chunkCues.last.localEnd;
+          i + 1 < starts.length ? starts[i + 1]! : chunkCues.last.localEnd;
       result[previous.wordIndex] = WordCue(
         wordIndex: previous.wordIndex,
         chunkIndex: chunkIndex,
-        start: globalOffset + starts[i],
+        start: globalOffset + starts[i]!,
         end: globalOffset + end,
         localStart: starts[i],
         localEnd: end,
+        hasSourceTiming: sourceStarts[i],
       );
     }
   }
   return result;
+}
+
+/// A chunk is fully source-timed only if every one of its cues has an anchor.
+Set<int> fullySourceTimedChunks(List<WordCue> cues) {
+  final complete = <int, bool>{};
+  for (final cue in cues) {
+    complete[cue.chunkIndex] =
+        (complete[cue.chunkIndex] ?? true) && cue.hasSourceTiming;
+  }
+  return {
+    for (final entry in complete.entries)
+      if (entry.value) entry.key
+  };
 }
 
 /// A seek target that can be passed directly to the audio layer.
@@ -311,19 +404,48 @@ int wordIndexForChunkPosition({
   if (cues.isEmpty) {
     return 0;
   }
-  final chunkCues = cues.where((cue) => cue.chunkIndex == chunkIndex).toList();
-  if (chunkCues.isEmpty) {
+  // Cues are ordered by chunk and then by local position. Avoid scanning and
+  // allocating a list of every cue on each playback-position update.
+  var low = 0;
+  var high = cues.length;
+  while (low < high) {
+    final mid = low + ((high - low) >> 1);
+    if (cues[mid].chunkIndex < chunkIndex) {
+      low = mid + 1;
+    } else {
+      high = mid;
+    }
+  }
+  final first = low;
+  if (first == cues.length || cues[first].chunkIndex != chunkIndex) {
     return wordIndexForPosition(position, cues);
   }
-  for (final cue in chunkCues) {
-    if (position >= cue.localStart && position < cue.localEnd) {
+  high = cues.length;
+  while (low < high) {
+    final mid = low + ((high - low) >> 1);
+    if (cues[mid].chunkIndex <= chunkIndex) {
+      low = mid + 1;
+    } else {
+      high = mid;
+    }
+  }
+  final last = low - 1;
+  low = first;
+  high = last;
+  while (low <= high) {
+    final mid = low + ((high - low) >> 1);
+    final cue = cues[mid];
+    if (position < cue.localStart) {
+      high = mid - 1;
+    } else if (position >= cue.localEnd) {
+      low = mid + 1;
+    } else {
       return cue.wordIndex;
     }
   }
-  if (position < chunkCues.first.localStart) {
-    return chunkCues.first.wordIndex;
-  }
-  return chunkCues.last.wordIndex;
+  return position < cues[first].localStart
+      ? cues[first].wordIndex
+      : cues[last].wordIndex;
 }
 
 WordSeekTarget? seekTargetForWord(int wordIndex, List<WordCue> cues) {

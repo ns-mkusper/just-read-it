@@ -72,6 +72,29 @@ void main() {
           reason: 'Alignment averaged $averageMs ms');
     });
 
+    test('chunk lookup averages under 100µs with 100k words', () {
+      final cues = buildChunkedWordCues(
+        chunkWordCounts: List.filled(2000, 50),
+        chunkDurations: List.filled(2000, const Duration(seconds: 5)),
+        fallbackTotalDuration: const Duration(seconds: 10000),
+      );
+      final watch = Stopwatch()..start();
+      for (var i = 0; i < iterations; i++) {
+        final chunk = (i * 31) % 2000;
+        expect(
+          wordIndexForChunkPosition(
+            chunkIndex: chunk,
+            position: const Duration(seconds: 1),
+            cues: cues,
+          ),
+          chunk * 50 + 10,
+        );
+      }
+      final averageUs = watch.elapsedMicroseconds / iterations;
+      expect(averageUs, lessThan(100),
+          reason: 'Chunk lookup averaged $averageUs µs');
+    });
+
     test('wordIndexForPosition resolves under 800µs', () {
       final cues = buildWordCues(4000, const Duration(minutes: 5));
       final sw = Stopwatch()..start();

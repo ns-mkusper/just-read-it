@@ -100,6 +100,8 @@ jobs:
           channel: stable
       - name: Flutter pub get
         run: flutter pub get
+      - name: Acoustic diagnostic tests
+        run: python3 -m unittest discover -s tool -p 'test_android_acoustic_accuracy.py' -v
       - name: Flutter analyze
         run: flutter analyze
       - name: Flutter tests

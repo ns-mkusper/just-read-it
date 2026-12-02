@@ -205,6 +205,7 @@ class TtsService implements SpeechService {
   List<String> _alignedChunks = const [];
   List<List<SpokenWordTiming>> _alignedTimings = const [];
   Set<int> _accuratelyTimedChunks = const {};
+  bool _allowPartialAndroidTimings = false;
   int _currentTimelineChunk = 0;
   Completer<void>? _pendingSeekCancellation;
   Future<void> _androidSynthesisTail = Future<void>.value();
@@ -284,6 +285,7 @@ class TtsService implements SpeechService {
     _alignedChunks = const [];
     _alignedTimings = const [];
     _accuratelyTimedChunks = const {};
+    _allowPartialAndroidTimings = false;
     _currentTimelineChunk = 0;
     _ref.read(wordTimingApproximateProvider.notifier).state = false;
     _ref.read(ttsStatusProvider.notifier).state = 'Preparing audio...';
@@ -356,6 +358,7 @@ class TtsService implements SpeechService {
     );
     _alignedChunks = chunks;
     _alignedTimings = [first.timings];
+    _allowPartialAndroidTimings = true;
     _attachChunkedTextTimeline(text, chunks, totalDuration, handler);
     _ref.read(wordChunkDurationsProvider.notifier).state = [first.duration];
     _refreshChunkedWordCues();
@@ -1129,11 +1132,9 @@ class TtsService implements SpeechService {
             cues: cues,
             chunks: _alignedChunks,
             timings: _alignedTimings,
+            allowPartial: _allowPartialAndroidTimings,
           );
-    _accuratelyTimedChunks = {
-      for (var i = 0; i < cues.length; i++)
-        if (!identical(cues[i], aligned[i])) cues[i].chunkIndex,
-    };
+    _accuratelyTimedChunks = fullySourceTimedChunks(aligned);
     if (_alignedChunks.isNotEmpty) {
       _ref.read(wordTimingApproximateProvider.notifier).state =
           !_accuratelyTimedChunks.contains(_currentTimelineChunk);
