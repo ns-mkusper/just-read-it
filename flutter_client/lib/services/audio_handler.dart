@@ -48,12 +48,17 @@ class JustAudioPlayerController implements AudioPlayerController {
       : _player = player ?? AudioPlayer();
 
   final AudioPlayer _player;
+  late final Stream<Duration> _wordPositionStream =
+      _player.createPositionStream(
+    minPeriod: const Duration(milliseconds: 16),
+    maxPeriod: const Duration(milliseconds: 25),
+  );
 
   @override
   Stream<PlaybackEvent> get playbackEventStream => _player.playbackEventStream;
 
   @override
-  Stream<Duration> get positionStream => _player.positionStream;
+  Stream<Duration> get positionStream => _wordPositionStream;
 
   @override
   Stream<int?> get currentIndexStream => _player.currentIndexStream;
@@ -109,6 +114,7 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
   final AudioPlayerController _player;
   MediaItem? _currentItem;
   ConcatenatingAudioSource? _activePlaylist;
+  final _queueChanges = StreamController<void>.broadcast(sync: true);
 
   Future<Duration> playPcm(
     Uint8List pcmBytes,
@@ -177,11 +183,12 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
     if (_player.processingState == ProcessingState.completed &&
         _player.currentIndex != null) {
       await _player.seek(Duration.zero, index: playlist.children.length - 1);
-      await _player.play();
+      unawaited(_player.play());
       debugPrint(
         'JRI_PLAYLIST_RESUMED_AFTER_BUFFER_GAP index=${playlist.children.length - 1}',
       );
     }
+    _queueChanges.add(null);
   }
 
   Future<void> _playSource(
@@ -193,6 +200,7 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
     File? playbackExportFile,
   }) async {
     _activePlaylist = source is ConcatenatingAudioSource ? source : null;
+    _queueChanges.add(null);
     _currentItem = MediaItem(
       id: id,
       album: 'Just Read It',
@@ -302,6 +310,7 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
     await _player.pause();
     await _player.seek(Duration.zero, index: seekIndex);
     _activePlaylist = null;
+    _queueChanges.add(null);
     await _player.stop();
     debugPrint('JRI_PLAYBACK_STOPPED');
     playbackState.add(playbackState.value.copyWith(
@@ -313,6 +322,35 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
 
   @override
   Future<void> seek(Duration position) => _player.seek(position);
+
+  bool isWordChunkAvailable(int? chunkIndex) {
+    final playlist = _activePlaylist;
+    if (playlist == null || chunkIndex == null) return true;
+    return chunkIndex >= 0 && chunkIndex < playlist.children.length;
+  }
+
+  Future<bool> waitForWordChunk(int chunkIndex, Future<void> cancelled) async {
+    final playlist = _activePlaylist;
+    if (playlist == null || isWordChunkAvailable(chunkIndex)) return true;
+    final ready = Completer<bool>();
+    late final StreamSubscription<void> subscription;
+    subscription = _queueChanges.stream.listen((_) {
+      if (ready.isCompleted) return;
+      if (!identical(_activePlaylist, playlist)) {
+        ready.complete(false);
+      } else if (isWordChunkAvailable(chunkIndex)) {
+        ready.complete(true);
+      }
+    });
+    try {
+      return await Future.any<bool>([
+        ready.future,
+        cancelled.then((_) => false),
+      ]).timeout(const Duration(seconds: 60));
+    } finally {
+      await subscription.cancel();
+    }
+  }
 
   Future<void> seekToWordTarget(Duration position, {int? chunkIndex}) {
     final playlist = _activePlaylist;

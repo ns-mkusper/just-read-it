@@ -6,6 +6,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../services/audio_handler.dart';
+import '../services/model_repository.dart';
 import '../services/text_analysis.dart';
 import '../services/tts_service.dart';
 import 'components.dart';
@@ -169,6 +170,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
     });
 
     final wordIndex = ref.watch(currentWordIndexProvider);
+    final voiceBackend = ref.watch(
+      ttsConfigProvider.select((config) => config.voice.backend),
+    );
+    final approximateTiming = ref.watch(wordTimingApproximateProvider);
     final boundaries = ref.watch(wordBoundariesProvider);
     final effectiveBoundaries =
         boundaries.isEmpty ? computeWordBoundaries(widget.text) : boundaries;
@@ -243,6 +248,15 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
               key: const Key('player.status'),
               style: Theme.of(context).textTheme.bodyMedium,
             ),
+            if (voiceBackend != TtsEngineBackend.fliteClassic ||
+                approximateTiming) ...[
+              const SizedBox(height: 4),
+              Text(
+                'Word timing is approximate.',
+                key: const Key('player.approximate_timing'),
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            ],
             if (currentWordText.isNotEmpty) ...[
               const SizedBox(height: 4),
               Text(
@@ -287,15 +301,27 @@ class _HighlightedText extends StatefulWidget {
 }
 
 class _HighlightedTextState extends State<_HighlightedText> {
+  static final _sentenceEnding = RegExp(r'''[.!?…]+["'’”\)\]\}]*(?=\s|$)''');
+
   void _handleTapUp(TapUpDetails details) {
     final paragraph = _findRenderParagraph(context.findRenderObject());
     if (paragraph == null) return;
-    final position = paragraph.getPositionForOffset(
-      paragraph.globalToLocal(details.globalPosition),
-    );
-    final wordIndex = _wordIndexAtTextOffset(position.offset);
-    if (wordIndex == null) return;
-    widget.onWordTap(wordIndex);
+    final localPosition = paragraph.globalToLocal(details.globalPosition);
+    final offset = paragraph.getPositionForOffset(localPosition).offset;
+    // The text position is a caret, so a tap on the right half of a glyph can
+    // resolve to the offset immediately after the word.
+    for (final candidate in [offset, offset - 1]) {
+      final wordIndex = _wordIndexAtTextOffset(candidate);
+      if (wordIndex == null) continue;
+      final boundary = widget.boundaries[wordIndex];
+      final boxes = paragraph.getBoxesForSelection(
+        TextSelection(baseOffset: boundary.start, extentOffset: boundary.end),
+      );
+      if (boxes.any((box) => box.toRect().contains(localPosition))) {
+        widget.onWordTap(wordIndex);
+        return;
+      }
+    }
   }
 
   int? _wordIndexAtTextOffset(int offset) {
@@ -331,34 +357,56 @@ class _HighlightedTextState extends State<_HighlightedText> {
         child: Text(widget.text, style: Theme.of(context).textTheme.bodyLarge),
       );
     }
-    final spans = <TextSpan>[];
-    var cursor = 0;
-    final theme = Theme.of(context);
-    for (final boundary in widget.boundaries) {
-      if (boundary.start > cursor) {
-        spans.add(
-          TextSpan(text: widget.text.substring(cursor, boundary.start)),
-        );
+    final active = widget.boundaries[widget.activeIndex];
+    var sentenceStart = 0;
+    var sentenceEnd = widget.text.length;
+    for (final ending in _sentenceEnding.allMatches(widget.text)) {
+      if (ending.end <= active.start) {
+        sentenceStart = ending.end;
+      } else {
+        sentenceEnd = ending.end;
+        break;
       }
-      final wordText = widget.text.substring(boundary.start, boundary.end);
-      final isActive = boundary.index == widget.activeIndex;
-      spans.add(
-        TextSpan(
-          text: wordText,
-          style: isActive
-              ? TextStyle(
-                  backgroundColor: theme.colorScheme.primary,
-                  color: theme.colorScheme.onPrimary,
-                  fontWeight: FontWeight.bold,
-                )
-              : TextStyle(color: theme.colorScheme.primary),
-        ),
-      );
+    }
+    while (sentenceStart < active.start &&
+        widget.text[sentenceStart].trim().isEmpty) {
+      sentenceStart++;
+    }
+    while (sentenceEnd > active.end &&
+        widget.text[sentenceEnd - 1].trim().isEmpty) {
+      sentenceEnd--;
+    }
+
+    final spans = <TextSpan>[];
+    final colors = Theme.of(context).colorScheme;
+    void addRange(int start, int end,
+        {bool word = false, bool active = false}) {
+      for (final split in [sentenceStart, sentenceEnd, end]) {
+        final partEnd = split.clamp(start, end);
+        if (partEnd == start) continue;
+        final inSentence = start >= sentenceStart && start < sentenceEnd;
+        spans.add(TextSpan(
+          text: widget.text.substring(start, partEnd),
+          style: TextStyle(
+            backgroundColor: inSentence ? colors.primaryContainer : null,
+            color: inSentence
+                ? (active ? colors.primary : colors.onPrimaryContainer)
+                : (word ? colors.primary : null),
+            fontWeight: active ? FontWeight.bold : null,
+          ),
+        ));
+        start = partEnd;
+      }
+    }
+
+    var cursor = 0;
+    for (final boundary in widget.boundaries) {
+      addRange(cursor, boundary.start);
+      addRange(boundary.start, boundary.end,
+          word: true, active: boundary.index == widget.activeIndex);
       cursor = boundary.end;
     }
-    if (cursor < widget.text.length) {
-      spans.add(TextSpan(text: widget.text.substring(cursor)));
-    }
+    addRange(cursor, widget.text.length);
     return SingleChildScrollView(
       child: MouseRegion(
         cursor: SystemMouseCursors.click,

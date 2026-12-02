@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:just_read_it/services/tts_service.dart';
+import 'package:just_read_it/services/text_analysis.dart';
 
 void main() {
   test('splits long markdown into bounded platform TTS chunks without loss',
@@ -19,6 +20,15 @@ void main() {
     expect(joined, contains('See you at the end'));
     expect(joined.replaceAll(RegExp(r'\s+'), ' '),
         contains('without relying on any named copyrighted work'));
+  });
+
+  test('Flite chunks preserve text and never split a token', () {
+    final text = '  alpha ${'longword' * 60} beta  *** gamma 😀 end';
+    final chunks = splitFliteText(text, maxChars: 30);
+    expect(chunks.join(), text);
+    expect(chunks.any((chunk) => chunk.contains('longword' * 60)), isTrue);
+    expect(chunks.expand(computeWordBoundaries).length,
+        computeWordBoundaries(text).length);
   });
 
   test('stitches platform WAV chunks into one valid PCM WAV', () async {

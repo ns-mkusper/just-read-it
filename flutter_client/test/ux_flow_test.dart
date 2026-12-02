@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:just_audio/just_audio.dart';
@@ -11,8 +12,11 @@ import 'package:just_read_it/main.dart';
 import 'package:just_read_it/services/audio_handler.dart';
 import 'package:just_read_it/services/document_picker.dart';
 import 'package:just_read_it/services/document_repository.dart';
+import 'package:just_read_it/services/model_repository.dart';
 import 'package:just_read_it/services/tts_preferences_repository.dart';
 import 'package:just_read_it/services/tts_service.dart';
+import 'package:just_read_it/services/text_analysis.dart';
+import 'package:just_read_it/ui/player_screen.dart';
 
 void main() {
   late Directory tempDir;
@@ -96,6 +100,175 @@ void main() {
     await tester.pump();
 
     expect(speech.lastSeekWordIndex, 0);
+  });
+
+  testWidgets('tapping the right edge of a word seeks to that word',
+      (tester) async {
+    _setSurface(tester, const Size(390, 844));
+    await _pumpApp(tester, tempDir, speech);
+    await tester.enterText(
+        find.byKey(const Key('editor.text')), 'One two three');
+    await tester.pump();
+    await tester.tap(find.text('Read Aloud'));
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 10)),
+    );
+    await tester.pump();
+
+    final paragraph = tester.renderObject<RenderParagraph>(
+      find.byKey(const Key('player.highlight.rich_text')),
+    );
+    final box = paragraph
+        .getBoxesForSelection(
+          const TextSelection(baseOffset: 4, extentOffset: 7),
+        )
+        .single
+        .toRect();
+    await tester.tapAt(paragraph.localToGlobal(
+      Offset(box.right - 0.5, box.center.dy),
+    ));
+    await tester.pump();
+    expect(speech.lastSeekWordIndex, 1);
+  });
+
+  testWidgets('sentence background follows active word across wrapped text',
+      (tester) async {
+    _setSurface(tester, const Size(260, 844));
+    const text = '  First sentence!  "Second sentence, with several lengthy '
+        'words that should wrap\nwith wrapped words?"  Last one.';
+    final boundaries = computeWordBoundaries(text);
+    final container = ProviderContainer(overrides: [
+      ttsServiceProvider.overrideWithValue(speech),
+      audioHandlerProvider.overrideWithValue(Future.value(
+        TtsAudioHandler(player: _FakeAudioPlayerController()),
+      )),
+    ]);
+    addTearDown(container.dispose);
+    await tester.pumpWidget(UncontrolledProviderScope(
+      container: container,
+      child: const MaterialApp(home: PlayerScreen(text: text)),
+    ));
+    await tester.pump();
+
+    void expectHighlight(String sentence, String word) {
+      final richText = tester.widget<RichText>(
+        find.byKey(const Key('player.highlight.rich_text')),
+      );
+      expect(richText.text.toPlainText(), text);
+      final colors = Theme.of(tester.element(
+        find.byKey(const Key('player.highlight.rich_text')),
+      )).colorScheme;
+      final spans = (richText.text as TextSpan).children!.cast<TextSpan>();
+      expect(
+        spans
+            .where((span) =>
+                span.style?.backgroundColor == colors.primaryContainer)
+            .map((span) => span.text)
+            .join(),
+        sentence,
+      );
+      expect(
+        spans
+            .where((span) =>
+                span.style?.backgroundColor == colors.primaryContainer &&
+                span.style?.color == colors.primary)
+            .map((span) => span.text)
+            .join(),
+        word,
+      );
+      expect(
+        spans
+            .where((span) =>
+                span.style?.backgroundColor == colors.primaryContainer &&
+                span.text != word)
+            .every((span) => span.style?.color == colors.onPrimaryContainer),
+        isTrue,
+      );
+    }
+
+    expectHighlight('First sentence!', 'First');
+    final wrappedIndex = boundaries.indexWhere(
+      (boundary) => text.substring(boundary.start, boundary.end) == 'wrapped',
+    );
+    container.read(currentWordIndexProvider.notifier).state = wrappedIndex;
+    await tester.pump();
+    expectHighlight(
+      '"Second sentence, with several lengthy words that should wrap\n'
+          'with wrapped words?"',
+      'wrapped',
+    );
+
+    final paragraph = tester.renderObject<RenderParagraph>(
+      find.byKey(const Key('player.highlight.rich_text')),
+    );
+    final beforeNewline = paragraph.getBoxesForSelection(TextSelection(
+      baseOffset: text.indexOf('Second'),
+      extentOffset: text.indexOf('\n'),
+    ));
+    expect(beforeNewline.map((box) => box.top).toSet().length, greaterThan(1),
+        reason: 'Text should wrap.');
+    final wrapped = boundaries[wrappedIndex];
+    final box = paragraph
+        .getBoxesForSelection(TextSelection(
+          baseOffset: wrapped.start,
+          extentOffset: wrapped.end,
+        ))
+        .last
+        .toRect();
+    await tester.tapAt(paragraph.localToGlobal(
+      Offset(box.right - 0.5, box.center.dy),
+    ));
+    await tester.pump();
+    expect(speech.lastSeekWordIndex, wrappedIndex);
+
+    container.read(currentWordIndexProvider.notifier).state =
+        boundaries.length - 1;
+    await tester.pump();
+    expectHighlight('Last one.', 'one');
+  });
+
+  testWidgets('non-Flite voices show an approximate word timing note',
+      (tester) async {
+    _setSurface(tester, const Size(390, 844));
+    await _pumpApp(tester, tempDir, speech);
+    await tester.enterText(
+        find.byKey(const Key('editor.text')), 'Hello world.');
+    await tester.pump();
+    await tester.tap(find.text('Read Aloud'));
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 10)),
+    );
+    await tester.pump();
+
+    final note = find.byKey(const Key('player.approximate_timing'));
+    expect(note, findsNothing);
+    final container =
+        ProviderScope.containerOf(tester.element(find.byType(TtsApp)));
+    for (final backend in [
+      TtsEngineBackend.androidSystem,
+      TtsEngineBackend.piper
+    ]) {
+      container.read(ttsConfigProvider.notifier).selectVoice(VoiceSelection(
+            id: backend.name,
+            displayName: backend.name,
+            backend: backend,
+          ));
+      await tester.pump();
+      expect(note, findsOneWidget);
+      expect(find.text('Word timing is approximate.'), findsOneWidget);
+    }
+    container.read(ttsConfigProvider.notifier).selectVoice(const VoiceSelection(
+          id: 'flite-classic',
+          displayName: 'Motorola Male (Flite)',
+          backend: TtsEngineBackend.fliteClassic,
+        ));
+    await tester.pump();
+    expect(note, findsNothing);
+    container.read(wordTimingApproximateProvider.notifier).state = true;
+    await tester.pump();
+    expect(note, findsOneWidget);
   });
 
   testWidgets('uses Motorola Male (Flite) as the default voice label',

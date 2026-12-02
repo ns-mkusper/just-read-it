@@ -46,11 +46,21 @@ pub struct TtsState {
     pub current_model: String,
 }
 
+/// A token's UTF-16 input range and source-audio timing, relative to the full synthesis result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WordTiming {
+    pub text_start: u32,
+    pub text_end: u32,
+    pub start_micros: u64,
+    pub end_micros: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioChunk {
     pub pcm: Vec<i16>,
     pub sample_rate: u32,
     pub start_text_idx: usize,
+    pub word_timings: Vec<WordTiming>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -160,17 +170,47 @@ pub fn stream_audio(text: String, request: EngineRequest, sink: StreamSink<Audio
     });
 }
 
+fn frame_to_chunk(frame: AudioFrame) -> AudioChunk {
+    AudioChunk {
+        pcm: frame.samples,
+        sample_rate: frame.sample_rate,
+        start_text_idx: frame.associated_text_idx,
+        word_timings: frame.word_timings,
+    }
+}
+
 fn dispatch_frames(frames: Vec<AudioFrame>, sink: StreamSink<AudioChunk>) {
     for frame in frames {
-        let chunk = AudioChunk {
-            pcm: frame.samples,
-            sample_rate: frame.sample_rate,
-            start_text_idx: frame.associated_text_idx,
-        };
+        let chunk = frame_to_chunk(frame);
         if sink.add(chunk).is_err() {
             return;
         }
         thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_chunk_preserves_word_timing() {
+        let timing = WordTiming {
+            text_start: 1,
+            text_end: 4,
+            start_micros: 123,
+            end_micros: 456,
+        };
+        let chunk = frame_to_chunk(AudioFrame {
+            samples: vec![1, -1],
+            sample_rate: 8000,
+            associated_text_idx: 0,
+            word_timings: vec![timing.clone()],
+        });
+        assert_eq!(chunk.word_timings, vec![timing]);
+        let encoded = serde_json::to_string(&chunk).unwrap();
+        let decoded: AudioChunk = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.word_timings, chunk.word_timings);
     }
 }
 

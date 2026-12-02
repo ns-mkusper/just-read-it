@@ -1,8 +1,11 @@
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:just_read_it/services/audio_handler.dart';
+import 'package:just_read_it/services/text_analysis.dart';
+import 'package:just_read_it/services/tts_service.dart';
 
 void main() {
   test('seekToWordTarget seeks to queued chunk index', () async {
@@ -33,6 +36,129 @@ void main() {
     expect(player.seekCalls, hasLength(1));
     expect(player.seekCalls.single.position, const Duration(milliseconds: 750));
     expect(player.seekCalls.single.index, 1);
+  });
+
+  test('failed word seek leaves the current highlight unchanged', () async {
+    final player = _FakeAudioPlayerController();
+    final handler = TtsAudioHandler(player: player);
+    final tempDir = await Directory.systemTemp.createTemp('jri_failed_seek_');
+    addTearDown(() => tempDir.delete(recursive: true));
+    final file = File('${tempDir.path}/first.wav')..writeAsBytesSync([0]);
+    await handler.playFileQueue(
+      file,
+      duration: const Duration(seconds: 1),
+      totalDuration: const Duration(seconds: 2),
+    );
+    final container = ProviderContainer(overrides: [
+      audioHandlerProvider.overrideWithValue(Future.value(handler)),
+    ]);
+    addTearDown(container.dispose);
+    container.read(wordBoundariesProvider.notifier).state =
+        computeWordBoundaries('one two');
+    container.read(wordCuesProvider.notifier).state =
+        buildWordCues(2, const Duration(seconds: 2));
+    player.failSeek = true;
+    await expectLater(
+      container.read(ttsServiceProvider).seekToWord(1),
+      throwsStateError,
+    );
+    expect(container.read(currentWordIndexProvider), 0);
+  });
+
+  test('pending seek waits for audio and uses the measured target', () async {
+    final player = _FakeAudioPlayerController();
+    final handler = TtsAudioHandler(player: player);
+    final tempDir = await Directory.systemTemp.createTemp('jri_pending_seek_');
+    addTearDown(() => tempDir.delete(recursive: true));
+    final first = File('${tempDir.path}/first.wav')..writeAsBytesSync([0]);
+    final second = File('${tempDir.path}/second.wav')..writeAsBytesSync([0]);
+    await handler.playFileQueue(first,
+        duration: const Duration(seconds: 1),
+        totalDuration: const Duration(seconds: 3));
+    final container = ProviderContainer(overrides: [
+      audioHandlerProvider.overrideWithValue(Future.value(handler)),
+    ]);
+    addTearDown(container.dispose);
+    container.read(wordBoundariesProvider.notifier).state =
+        computeWordBoundaries('one two three');
+    container.read(wordCuesProvider.notifier).state = buildChunkedWordCues(
+      chunkWordCounts: [1, 2],
+      chunkDurations: [const Duration(seconds: 1)],
+      fallbackTotalDuration: const Duration(seconds: 3),
+    );
+    final pending = container.read(ttsServiceProvider).seekToWord(2);
+    await Future<void>.delayed(Duration.zero);
+    expect(container.read(ttsStatusProvider), 'Buffering selected word...');
+    expect(container.read(currentWordIndexProvider), 0);
+    container.read(wordCuesProvider.notifier).state = buildChunkedWordCues(
+      chunkWordCounts: [1, 2],
+      chunkDurations: [const Duration(seconds: 1), const Duration(seconds: 4)],
+      fallbackTotalDuration: const Duration(seconds: 5),
+    );
+    await handler.appendFileToQueue(second);
+    await pending;
+    expect(player.seekCalls.last.index, 1);
+    expect(player.seekCalls.last.position, const Duration(seconds: 2));
+    expect(container.read(currentWordIndexProvider), 2);
+  });
+
+  test('a later tap cancels a pending unbuffered seek', () async {
+    final player = _FakeAudioPlayerController();
+    final handler = TtsAudioHandler(player: player);
+    final tempDir = await Directory.systemTemp.createTemp('jri_cancel_seek_');
+    addTearDown(() => tempDir.delete(recursive: true));
+    final first = File('${tempDir.path}/first.wav')..writeAsBytesSync([0]);
+    final second = File('${tempDir.path}/second.wav')..writeAsBytesSync([0]);
+    await handler.playFileQueue(first,
+        duration: const Duration(seconds: 1),
+        totalDuration: const Duration(seconds: 2));
+    final container = ProviderContainer(overrides: [
+      audioHandlerProvider.overrideWithValue(Future.value(handler)),
+    ]);
+    addTearDown(container.dispose);
+    container.read(wordBoundariesProvider.notifier).state =
+        computeWordBoundaries('one two');
+    container.read(wordCuesProvider.notifier).state = buildChunkedWordCues(
+      chunkWordCounts: [1, 1],
+      chunkDurations: [const Duration(seconds: 1), const Duration(seconds: 1)],
+      fallbackTotalDuration: const Duration(seconds: 2),
+    );
+    final speech = container.read(ttsServiceProvider);
+    final pending = speech.seekToWord(1);
+    await Future<void>.delayed(Duration.zero);
+    await speech.seekToWord(0);
+    await pending;
+    await handler.appendFileToQueue(second);
+    expect(player.seekCalls.map((call) => call.index), [0]);
+    expect(container.read(currentWordIndexProvider), 0);
+  });
+
+  test('stopping cancels a pending seek', () async {
+    final player = _FakeAudioPlayerController();
+    final handler = TtsAudioHandler(player: player);
+    final tempDir = await Directory.systemTemp.createTemp('jri_stop_seek_');
+    addTearDown(() => tempDir.delete(recursive: true));
+    final file = File('${tempDir.path}/first.wav')..writeAsBytesSync([0]);
+    await handler.playFileQueue(file,
+        duration: const Duration(seconds: 1),
+        totalDuration: const Duration(seconds: 2));
+    final container = ProviderContainer(overrides: [
+      audioHandlerProvider.overrideWithValue(Future.value(handler)),
+    ]);
+    addTearDown(container.dispose);
+    container.read(wordBoundariesProvider.notifier).state =
+        computeWordBoundaries('one two');
+    container.read(wordCuesProvider.notifier).state = buildChunkedWordCues(
+      chunkWordCounts: [1, 1],
+      chunkDurations: [const Duration(seconds: 1), const Duration(seconds: 1)],
+      fallbackTotalDuration: const Duration(seconds: 2),
+    );
+    final pending = container.read(ttsServiceProvider).seekToWord(1);
+    await Future<void>.delayed(Duration.zero);
+    container.read(ttsStopSignalProvider.notifier).state++;
+    await pending;
+    expect(player.seekCalls, isEmpty);
+    expect(container.read(currentWordIndexProvider), 0);
   });
 
   test('stop rewinds queued playback to the first chunk before stopping',
@@ -69,6 +195,7 @@ class _FakeAudioPlayerController implements AudioPlayerController {
   final seekCalls = <_SeekCall>[];
 
   var pauseCalls = 0;
+  var failSeek = false;
   var stopCalls = 0;
   var playingValue = false;
   var positionValue = Duration.zero;
@@ -135,6 +262,7 @@ class _FakeAudioPlayerController implements AudioPlayerController {
 
   @override
   Future<void> seek(Duration position, {int? index}) async {
+    if (failSeek) throw StateError('Native seek failed');
     seekCalls.add(_SeekCall(position, index));
     positionValue = position;
     if (index != null) {

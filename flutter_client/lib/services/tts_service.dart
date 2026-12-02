@@ -30,6 +30,7 @@ final wordBoundariesProvider = StateProvider<List<TextWordBoundary>>(
   (ref) => const [],
 );
 final wordCuesProvider = StateProvider<List<WordCue>>((ref) => const []);
+final wordTimingApproximateProvider = StateProvider<bool>((ref) => false);
 final wordChunkOffsetsProvider = StateProvider<List<int>>((ref) => const []);
 final wordChunkDurationsProvider = StateProvider<List<Duration>>(
   (ref) => const [],
@@ -143,38 +144,96 @@ abstract class SpeechService {
 
 class TtsService implements SpeechService {
   TtsService(this._ref) {
-    _ref.onDispose(() => _positionSub?.cancel());
+    _ref.onDispose(() {
+      _cancelPendingSeek();
+      _positionSub?.cancel();
+    });
+    _ref.listen<int>(ttsStopSignalProvider, (previous, next) {
+      if (previous != next) _cancelPendingSeek();
+    });
   }
 
   final Ref _ref;
   StreamSubscription<Duration>? _positionSub;
+  List<String> _alignedChunks = const [];
+  List<List<SpokenWordTiming>> _alignedTimings = const [];
+  Set<int> _accuratelyTimedChunks = const {};
+  int _currentTimelineChunk = 0;
+  Completer<void>? _pendingSeekCancellation;
+
+  void _cancelPendingSeek() {
+    final cancellation = _pendingSeekCancellation;
+    if (cancellation != null && !cancellation.isCompleted) {
+      cancellation.complete();
+    }
+    _pendingSeekCancellation = null;
+  }
 
   @override
   Future<void> seekToWord(int wordIndex) async {
-    final cues = _ref.read(wordCuesProvider);
-    final target = seekTargetForWord(wordIndex, cues);
-    if (target == null) {
-      return;
+    _cancelPendingSeek();
+    final cancellation = Completer<void>();
+    _pendingSeekCancellation = cancellation;
+    try {
+      var cues = _ref.read(wordCuesProvider);
+      var target = seekTargetForWord(wordIndex, cues);
+      if (target == null) {
+        throw StateError('Audio is still preparing.');
+      }
+      final boundaries = _ref.read(wordBoundariesProvider);
+      final clampedWordIndex = boundaries.isEmpty
+          ? wordIndex.clamp(0, cues.length - 1).toInt()
+          : wordIndex.clamp(0, boundaries.length - 1).toInt();
+      final audioHandler = await _ref.read(audioHandlerProvider);
+      if (cancellation.isCompleted) return;
+      final chunkIndex = target.chunkIndex;
+      if (chunkIndex != null &&
+          !audioHandler.isWordChunkAvailable(chunkIndex)) {
+        _ref.read(ttsStatusProvider.notifier).state =
+            'Buffering selected word...';
+        if (!await audioHandler.waitForWordChunk(
+            chunkIndex, cancellation.future)) {
+          return;
+        }
+        if (cancellation.isCompleted) return;
+        cues = _ref.read(wordCuesProvider);
+        target = seekTargetForWord(clampedWordIndex, cues);
+        if (target == null || target.chunkIndex != chunkIndex) {
+          throw StateError('The selected word is no longer available.');
+        }
+      }
+      await audioHandler.seekToWordTarget(
+        target.position,
+        chunkIndex: target.chunkIndex,
+      );
+      if (!cancellation.isCompleted) {
+        _ref.read(currentWordIndexProvider.notifier).state = clampedWordIndex;
+      }
+    } finally {
+      if (identical(_pendingSeekCancellation, cancellation)) {
+        _pendingSeekCancellation = null;
+        if (_ref.read(ttsStatusProvider) == 'Buffering selected word...') {
+          final handler = await _ref.read(audioHandlerProvider);
+          _ref.read(ttsStatusProvider.notifier).state =
+              handler.isPlaying ? 'Playing' : 'Paused';
+        }
+      }
     }
-    final boundaries = _ref.read(wordBoundariesProvider);
-    final clampedWordIndex = boundaries.isEmpty
-        ? wordIndex.clamp(0, cues.length - 1).toInt()
-        : wordIndex.clamp(0, boundaries.length - 1).toInt();
-    _ref.read(currentWordIndexProvider.notifier).state = clampedWordIndex;
-    final audioHandler = await _ref.read(audioHandlerProvider);
-    await audioHandler.seekToWordTarget(
-      target.position,
-      chunkIndex: target.chunkIndex,
-    );
   }
 
   @override
   Future<void> speak(String rawText) async {
-    final text = rawText.trim();
-    if (text.isEmpty) {
+    final text = rawText;
+    if (text.trim().isEmpty) {
       return;
     }
+    _cancelPendingSeek();
     final stopSignal = _ref.read(ttsStopSignalProvider);
+    _alignedChunks = const [];
+    _alignedTimings = const [];
+    _accuratelyTimedChunks = const {};
+    _currentTimelineChunk = 0;
+    _ref.read(wordTimingApproximateProvider.notifier).state = false;
     _ref.read(ttsStatusProvider.notifier).state = 'Preparing audio...';
     unawaited(_ref.read(audioHandlerProvider));
 
@@ -471,11 +530,10 @@ class TtsService implements SpeechService {
     int stopSignal,
   ) async {
     await initializeTtsBridge();
-    final chunks = splitPlatformTtsText(
-      text,
-      maxChars: _platformStartupChunkMaxChars,
-    );
+    final chunks =
+        splitFliteText(text, maxChars: _platformStartupChunkMaxChars);
     if (chunks.isEmpty) return;
+    _alignedChunks = chunks;
 
     final startupTimer = Stopwatch()..start();
     _ref.read(ttsStatusProvider.notifier).state =
@@ -500,6 +558,10 @@ class TtsService implements SpeechService {
       firstDuration: firstDuration,
     );
     final audioHandler = await _ref.read(audioHandlerProvider);
+    _attachChunkedTextTimeline(text, chunks, totalDuration, audioHandler);
+    _ref.read(wordChunkDurationsProvider.notifier).state = [firstDuration];
+    _alignedTimings = [firstChunk.wordTimings];
+    _refreshChunkedWordCues();
     await audioHandler.playFileQueue(
       firstFile,
       duration: firstDuration,
@@ -513,9 +575,6 @@ class TtsService implements SpeechService {
     }
     _ref.read(ttsStatusProvider.notifier).state =
         'Playing chunk 1 of ${chunks.length}';
-    _attachChunkedTextTimeline(text, chunks, totalDuration, audioHandler);
-    _ref.read(wordChunkDurationsProvider.notifier).state = [firstDuration];
-    _refreshChunkedWordCues();
     debugPrint(
       'JRI_TTS_FIRST_AUDIO_READY_MS=${startupTimer.elapsedMilliseconds} '
       'chars=${chunks.first.length} totalChars=${text.length}',
@@ -623,6 +682,7 @@ class TtsService implements SpeechService {
     final buffer = BytesBuilder();
     int? sampleRate;
     var totalSamples = 0;
+    final wordTimings = <SpokenWordTiming>[];
     await for (final chunk in bridge.streamAudio(
       text: text,
       request: request,
@@ -633,12 +693,22 @@ class TtsService implements SpeechService {
       );
       buffer.add(pcmView);
       sampleRate ??= chunk.sampleRate;
+      wordTimings.addAll(chunk.wordTimings.map((timing) => SpokenWordTiming(
+            textStart: timing.textStart,
+            textEnd: timing.textEnd,
+            start: Duration(microseconds: timing.startMicros.toInt()),
+            end: Duration(microseconds: timing.endMicros.toInt()),
+          )));
       totalSamples += chunk.pcm.length;
     }
     if (totalSamples == 0) {
       throw StateError('Engine ${voice.id} produced no audio.');
     }
-    return _RustPcmAudio(buffer.takeBytes(), sampleRate ?? _fallbackSampleRate);
+    return _RustPcmAudio(
+      buffer.takeBytes(),
+      sampleRate ?? _fallbackSampleRate,
+      wordTimings,
+    );
   }
 
   Future<File> _writePcmWav(
@@ -694,6 +764,7 @@ class TtsService implements SpeechService {
         _ref.read(wordChunkDurationsProvider),
       )..add(duration);
       _ref.read(wordChunkDurationsProvider.notifier).state = durations;
+      _alignedTimings = [..._alignedTimings, audio.wordTimings];
       _refreshChunkedWordCues();
       await audioHandler.appendFileToQueue(file);
       debugPrint(
@@ -798,6 +869,11 @@ class TtsService implements SpeechService {
       final currentIndex = (handler.currentIndex ?? 0)
           .clamp(0, chunkWordCounts.length - 1)
           .toInt();
+      _currentTimelineChunk = currentIndex;
+      if (_alignedChunks.isNotEmpty) {
+        _ref.read(wordTimingApproximateProvider.notifier).state =
+            !_accuratelyTimedChunks.contains(currentIndex);
+      }
       var cues = _ref.read(wordCuesProvider);
       if (cues.isEmpty) {
         cues = buildChunkedWordCues(
@@ -827,11 +903,27 @@ class TtsService implements SpeechService {
     final durations = _ref.read(wordChunkDurationsProvider);
     final fallbackTotalDuration =
         _ref.read(wordTimelineFallbackDurationProvider);
-    _ref.read(wordCuesProvider.notifier).state = buildChunkedWordCues(
+    final cues = buildChunkedWordCues(
       chunkWordCounts: chunkWordCounts,
       chunkDurations: durations,
       fallbackTotalDuration: fallbackTotalDuration,
     );
+    final aligned = _alignedChunks.isEmpty
+        ? cues
+        : alignChunkWordCues(
+            cues: cues,
+            chunks: _alignedChunks,
+            timings: _alignedTimings,
+          );
+    _accuratelyTimedChunks = {
+      for (var i = 0; i < cues.length; i++)
+        if (!identical(cues[i], aligned[i])) cues[i].chunkIndex,
+    };
+    if (_alignedChunks.isNotEmpty) {
+      _ref.read(wordTimingApproximateProvider.notifier).state =
+          !_accuratelyTimedChunks.contains(_currentTimelineChunk);
+    }
+    _ref.read(wordCuesProvider.notifier).state = aligned;
   }
 }
 
@@ -885,6 +977,26 @@ Future<int> _platformMaxInputLength(FlutterTts flutterTts) async {
     }
   }
   return _platformChunkHardCap;
+}
+
+@visibleForTesting
+List<String> splitFliteText(String text, {required int maxChars}) {
+  final tokens = RegExp(r'\S+').allMatches(text).toList();
+  if (tokens.isEmpty) return const [];
+  final chunks = <String>[];
+  var start = 0;
+  var hasToken = false;
+  for (final token in tokens) {
+    if (computeWordBoundaries(token.group(0)!).isEmpty) continue;
+    if (hasToken && token.end - start > maxChars) {
+      chunks.add(text.substring(start, token.start));
+      start = token.start;
+      hasToken = false;
+    }
+    hasToken = true;
+  }
+  chunks.add(text.substring(start));
+  return chunks;
 }
 
 @visibleForTesting
@@ -1046,10 +1158,11 @@ Uint8List _wavHeader({
 }
 
 class _RustPcmAudio {
-  const _RustPcmAudio(this.pcmBytes, this.sampleRate);
+  const _RustPcmAudio(this.pcmBytes, this.sampleRate, this.wordTimings);
 
   final Uint8List pcmBytes;
   final int sampleRate;
+  final List<SpokenWordTiming> wordTimings;
 }
 
 class _PcmWav {

@@ -43,6 +43,71 @@ class WordCue {
   }
 }
 
+class SpokenWordTiming {
+  const SpokenWordTiming({
+    required this.textStart,
+    required this.textEnd,
+    required this.start,
+    required this.end,
+  });
+
+  final int textStart;
+  final int textEnd;
+  final Duration start;
+  final Duration end;
+}
+
+/// Replaces estimated chunk cues only when all displayed words can be mapped
+/// to ordered timings from the same synthesized audio.
+List<WordCue> alignChunkWordCues({
+  required List<WordCue> cues,
+  required List<String> chunks,
+  required List<List<SpokenWordTiming>> timings,
+}) {
+  final result = List<WordCue>.of(cues);
+  for (var chunkIndex = 0;
+      chunkIndex < chunks.length && chunkIndex < timings.length;
+      chunkIndex++) {
+    final chunkCues =
+        cues.where((cue) => cue.chunkIndex == chunkIndex).toList();
+    final boundaries = computeWordBoundaries(chunks[chunkIndex]);
+    if (chunkCues.isEmpty || chunkCues.length != boundaries.length) continue;
+    final starts = <Duration>[];
+    for (final boundary in boundaries) {
+      final matches = timings[chunkIndex].where((timing) =>
+          timing.textStart < boundary.end && timing.textEnd > boundary.start);
+      if (matches.isEmpty) break;
+      starts.add(matches.first.start);
+    }
+    if (starts.length != boundaries.length) continue;
+    var valid = true;
+    for (var i = 0; i < starts.length; i++) {
+      if (starts[i] < Duration.zero ||
+          starts[i] >= chunkCues.last.localEnd ||
+          (i > 0 && starts[i] <= starts[i - 1])) {
+        valid = false;
+        break;
+      }
+    }
+    if (!valid) continue;
+    final globalOffset = chunkCues.first.start - chunkCues.first.localStart;
+    for (var i = 0; i < chunkCues.length; i++) {
+      final previous = chunkCues[i];
+      final end =
+          i + 1 < starts.length ? starts[i + 1] : chunkCues.last.localEnd;
+      result[previous.wordIndex] = WordCue(
+        wordIndex: previous.wordIndex,
+        chunkIndex: chunkIndex,
+        start: globalOffset + starts[i],
+        end: globalOffset + end,
+        localStart: starts[i],
+        localEnd: end,
+      );
+    }
+  }
+  return result;
+}
+
 /// A seek target that can be passed directly to the audio layer.
 class WordSeekTarget {
   const WordSeekTarget({required this.position, this.chunkIndex});

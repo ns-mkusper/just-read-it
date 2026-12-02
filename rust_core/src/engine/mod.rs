@@ -4,6 +4,8 @@ use std::sync::Arc;
 use parking_lot::RwLock;
 use thiserror::Error;
 
+use crate::api::WordTiming;
+
 #[cfg(all(feature = "piper", not(target_os = "windows")))]
 use crate::api::PiperBackendConfig;
 
@@ -18,6 +20,7 @@ pub struct AudioFrame {
     pub samples: Vec<i16>,
     pub sample_rate: u32,
     pub associated_text_idx: usize,
+    pub word_timings: Vec<WordTiming>,
 }
 
 pub trait TTSEngine: Send + Sync + 'static {
@@ -183,6 +186,7 @@ pub fn chunk_audio_samples(
             samples,
             sample_rate,
             associated_text_idx: 0,
+            word_timings: Vec::new(),
         }];
     }
 
@@ -204,6 +208,7 @@ pub fn chunk_audio_samples(
             samples: chunk,
             sample_rate,
             associated_text_idx: start_idx,
+            word_timings: Vec::new(),
         });
         offset = end;
     }
@@ -227,6 +232,7 @@ mod tests {
             .collect();
 
         assert_eq!(frames[0].sample_rate, 16_000);
+        assert!(frames.iter().all(|frame| frame.word_timings.is_empty()));
         assert_eq!(samples.len(), 10_560);
         assert!(samples.iter().map(|sample| sample.abs()).max().unwrap() > 2_000);
         assert!(samples[1_000].abs() > 500);

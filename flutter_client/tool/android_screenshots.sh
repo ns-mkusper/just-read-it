@@ -132,6 +132,19 @@ if ! grep -q "JRI_WORD_SEEK_HIGHLIGHT_VALIDATED" build/screenshots/flutter-run.l
   exit 1
 fi
 
+flutter drive \
+  --driver=test_driver/integration_test.dart \
+  --target=integration_test/flite_fidelity_test.dart \
+  -d emulator-5554 \
+  >> build/screenshots/flutter-run.log 2>&1
+
+for marker in JRI_FLITE_FIDELITY_VALIDATED JRI_FLITE_LATER_CHUNK_SEEK_VALIDATED JRI_FLITE_CHUNK_TRANSITION_VALIDATED; do
+  if ! grep -q "$marker" build/screenshots/flutter-run.log; then
+    echo "Real Flite validation marker missing: $marker" >&2
+    exit 1
+  fi
+done
+
 if ! grep -q "JRI_LONG_DOC_FULL_TEXT_PLAYBACK_VALIDATED" build/screenshots/flutter-run.log; then
   echo "Full long markdown playback was not validated" >&2
   exit 1

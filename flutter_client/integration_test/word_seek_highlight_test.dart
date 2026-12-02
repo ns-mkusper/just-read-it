@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:just_read_it/services/audio_handler.dart';
+import 'package:just_read_it/api.dart' as bridge;
 import 'package:just_read_it/services/text_analysis.dart';
 import 'package:just_read_it/services/tts_service.dart';
 import 'package:just_read_it/ui/player_screen.dart';
@@ -17,7 +18,7 @@ void main() {
   testWidgets('word taps seek and update current highlighted word on emulator',
       (tester) async {
     const text =
-        'Alpha bravo charlie delta echo foxtrot golf hotel india juliet.';
+        'Alpha bravo charlie delta. echo foxtrot golf hotel india juliet.';
     final speech = _ControllableSpeechService();
     final audioHandler = TtsAudioHandler(player: _FakeAudioPlayerController());
 
@@ -40,28 +41,64 @@ void main() {
 
     _expectCurrentWord(tester, 'Alpha');
     _expectHighlightedWord(tester, 'Alpha');
+    _expectSentenceBackground(tester, 'Alpha bravo charlie delta.');
 
     await _tapWord(tester, text, 'echo');
     await tester.pumpAndSettle();
     expect(speech.seekRequests, contains(4));
     _expectCurrentWord(tester, 'echo');
     _expectHighlightedWord(tester, 'echo');
+    _expectSentenceBackground(tester, 'echo foxtrot golf hotel india juliet.');
 
-    await _tapWord(tester, text, 'juliet.');
+    await _tapWord(tester, text, 'juliet');
     await tester.pumpAndSettle();
     expect(speech.seekRequests, contains(9));
-    _expectCurrentWord(tester, 'juliet.');
-    _expectHighlightedWord(tester, 'juliet.');
+    _expectCurrentWord(tester, 'juliet');
+    _expectHighlightedWord(tester, 'juliet');
 
     await _tapWord(tester, text, 'bravo');
     await tester.pumpAndSettle();
     expect(speech.seekRequests, contains(1));
     _expectCurrentWord(tester, 'bravo');
     _expectHighlightedWord(tester, 'bravo');
+    _expectSentenceBackground(tester, 'Alpha bravo charlie delta.');
 
     debugPrint(
       'JRI_WORD_SEEK_HIGHLIGHT_VALIDATED seeks=${speech.seekRequests.join(',')}',
     );
+  });
+
+  testWidgets('real Flite timings drive audio seek', (tester) async {
+    const text = 'A supercalifragilisticexpialidocious word is quite long.';
+    final container = ProviderContainer();
+    addTearDown(container.dispose);
+    await tester.runAsync(() async {
+      final speech = container.read(ttsServiceProvider);
+      await speech.speak(text);
+      final handler = await container.read(audioHandlerProvider);
+      await handler.pause();
+      final native = await bridge
+          .streamAudio(
+            text: text,
+            request: const bridge.EngineRequest(
+              backend: bridge.EngineBackend.flite(),
+              gainDb: null,
+            ),
+          )
+          .first;
+      final cues = container.read(wordCuesProvider);
+      expect(native.wordTimings.length, cues.length);
+      expect(cues[1].localStart.inMicroseconds,
+          native.wordTimings[1].startMicros.toInt());
+      expect(cues[1].localStart.inMicroseconds,
+          isNot(cues.last.localEnd.inMicroseconds ~/ cues.length));
+      await speech.seekToWord(1);
+      expect(container.read(currentWordIndexProvider), 1);
+      expect((handler.position - cues[1].localStart).abs(),
+          lessThan(const Duration(milliseconds: 250)));
+      await handler.stop();
+      debugPrint('JRI_REAL_FLITE_WORD_SEEK_VALIDATED');
+    });
   });
 }
 
@@ -88,24 +125,48 @@ void _expectCurrentWord(WidgetTester tester, String word) {
   );
 }
 
+void _expectSentenceBackground(WidgetTester tester, String sentence) {
+  final finder = find.byKey(const Key('player.highlight.rich_text'));
+  final richText = tester.widget<RichText>(finder);
+  final background =
+      Theme.of(tester.element(finder)).colorScheme.primaryContainer;
+  final spans = (richText.text as TextSpan).children!.cast<TextSpan>();
+  expect(
+    spans
+        .where((span) => span.style?.backgroundColor == background)
+        .map((span) => span.text)
+        .join(),
+    sentence,
+  );
+}
+
 void _expectHighlightedWord(WidgetTester tester, String word) {
   final richText = tester.widget<RichText>(
     find.byKey(const Key('player.highlight.rich_text')),
   );
   final activeWords = <String>[];
-  _collectHighlightedWords(richText.text, activeWords);
+  final colors = Theme.of(tester.element(
+    find.byKey(const Key('player.highlight.rich_text')),
+  )).colorScheme;
+  _collectHighlightedWords(richText.text, activeWords, colors);
   expect(activeWords, [word]);
 }
 
-void _collectHighlightedWords(InlineSpan span, List<String> activeWords) {
+void _collectHighlightedWords(
+  InlineSpan span,
+  List<String> activeWords,
+  ColorScheme colors,
+) {
   if (span is TextSpan) {
-    if (span.style?.backgroundColor != null && span.text != null) {
+    if (span.style?.backgroundColor == colors.primaryContainer &&
+        span.style?.color == colors.primary &&
+        span.text != null) {
       activeWords.add(span.text!);
     }
     final children = span.children;
     if (children != null) {
       for (final child in children) {
-        _collectHighlightedWords(child, activeWords);
+        _collectHighlightedWords(child, activeWords, colors);
       }
     }
   }

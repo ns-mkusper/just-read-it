@@ -25,6 +25,8 @@ fn main() {
         build.file(flite.join(file));
     }
 
+    build.file("src/engine/flite_timing.c");
+    println!("cargo:rerun-if-changed=src/engine/flite_timing.c");
     build.compile("embedded_flite");
 }
 
