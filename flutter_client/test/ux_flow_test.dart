@@ -132,6 +132,141 @@ void main() {
     expect(speech.lastSeekWordIndex, 1);
   });
 
+  testWidgets('active word has a distinct readable highlight in both themes',
+      (tester) async {
+    _setSurface(tester, const Size(390, 844));
+    for (final theme in [ThemeData.light(), ThemeData.dark()]) {
+      final container = ProviderContainer(overrides: [
+        ttsServiceProvider.overrideWithValue(speech),
+        audioHandlerProvider.overrideWithValue(Future.value(
+          TtsAudioHandler(player: _FakeAudioPlayerController()),
+        )),
+      ]);
+      addTearDown(container.dispose);
+      await tester.pumpWidget(UncontrolledProviderScope(
+        container: container,
+        child: MaterialApp(
+          theme: theme,
+          home: const PlayerScreen(text: 'Bright word. Next sentence.'),
+        ),
+      ));
+      await tester.pump();
+      final richText = tester.widget<RichText>(
+        find.byKey(const Key('player.highlight.rich_text')),
+      );
+      final spans = (richText.text as TextSpan).children!.cast<TextSpan>();
+      final active = spans.singleWhere((span) => span.text == 'Bright');
+      final sentence = spans.singleWhere((span) => span.text == 'word');
+      final wordBackground = active.style!.backgroundColor!;
+      final sentenceBackground = sentence.style!.backgroundColor!;
+      final textColor = active.style!.color!;
+      double contrast(Color first, Color second) {
+        final a = first.computeLuminance();
+        final b = second.computeLuminance();
+        return a > b ? (a + .05) / (b + .05) : (b + .05) / (a + .05);
+      }
+
+      expect(contrast(wordBackground, sentenceBackground),
+          greaterThanOrEqualTo(3));
+      expect(contrast(textColor, wordBackground), greaterThanOrEqualTo(4.5));
+    }
+  });
+
+  testWidgets(
+      'playback follows off-screen words without scrolling visible words',
+      (tester) async {
+    _setSurface(tester, const Size(390, 844));
+    final text =
+        List.generate(60, (i) => 'Sentence $i has several readable words.')
+            .join(' ');
+    final boundaries = computeWordBoundaries(text);
+    final container = ProviderContainer(overrides: [
+      ttsServiceProvider.overrideWithValue(speech),
+      audioHandlerProvider.overrideWithValue(Future.value(
+        TtsAudioHandler(player: _FakeAudioPlayerController()),
+      )),
+    ]);
+    addTearDown(container.dispose);
+    await tester.pumpWidget(UncontrolledProviderScope(
+      container: container,
+      child: MaterialApp(home: PlayerScreen(text: text)),
+    ));
+    await tester.pump();
+    final area = find.byKey(const Key('player.highlight.text'));
+    final scrolling =
+        find.descendant(of: area, matching: find.byType(SingleChildScrollView));
+    final controller =
+        tester.widget<SingleChildScrollView>(scrolling).controller!;
+    expect(controller.offset, 0);
+    container.read(currentWordIndexProvider.notifier).state = 1;
+    await tester.pump();
+    await tester.pump();
+    expect(controller.offset, 0,
+        reason: 'Already-visible words should not move the text.');
+
+    Future<void> checkWordVisible(int index) async {
+      container.read(currentWordIndexProvider.notifier).state = index;
+      await tester.pump();
+      await tester.pump();
+      final paragraph = tester.renderObject<RenderParagraph>(
+        find.byKey(const Key('player.highlight.rich_text')),
+      );
+      final word = boundaries[index];
+      final box = paragraph
+          .getBoxesForSelection(
+            TextSelection(baseOffset: word.start, extentOffset: word.end),
+          )
+          .first
+          .toRect();
+      final center = paragraph.localToGlobal(box.center);
+      expect(tester.getRect(area).contains(center), isTrue,
+          reason: 'The current word should be visible after playback moves.');
+    }
+
+    await checkWordVisible(boundaries.length - 1);
+    expect(controller.offset, greaterThan(0));
+    await checkWordVisible(0);
+    expect(controller.offset, lessThan(10));
+  });
+
+  testWidgets('playback follows a word within one very long sentence',
+      (tester) async {
+    _setSurface(tester, const Size(390, 844));
+    final text = '${List.generate(300, (i) => 'word$i').join(' ')}.';
+    final boundaries = computeWordBoundaries(text);
+    final container = ProviderContainer(overrides: [
+      ttsServiceProvider.overrideWithValue(speech),
+      audioHandlerProvider.overrideWithValue(Future.value(
+        TtsAudioHandler(player: _FakeAudioPlayerController()),
+      )),
+    ]);
+    addTearDown(container.dispose);
+    await tester.pumpWidget(UncontrolledProviderScope(
+      container: container,
+      child: MaterialApp(home: PlayerScreen(text: text)),
+    ));
+    await tester.pump();
+    container.read(currentWordIndexProvider.notifier).state = 280;
+    await tester.pump();
+    await tester.pump();
+    final paragraph = tester.renderObject<RenderParagraph>(
+      find.byKey(const Key('player.highlight.rich_text')),
+    );
+    final word = boundaries[280];
+    final box = paragraph
+        .getBoxesForSelection(
+          TextSelection(baseOffset: word.start, extentOffset: word.end),
+        )
+        .first
+        .toRect();
+    expect(
+      tester
+          .getRect(find.byKey(const Key('player.highlight.text')))
+          .contains(paragraph.localToGlobal(box.center)),
+      isTrue,
+    );
+  });
+
   testWidgets('sentence background follows active word across wrapped text',
       (tester) async {
     _setSurface(tester, const Size(260, 844));
@@ -163,7 +298,8 @@ void main() {
       expect(
         spans
             .where((span) =>
-                span.style?.backgroundColor == colors.primaryContainer)
+                span.style?.backgroundColor == colors.primaryContainer ||
+                span.style?.backgroundColor == colors.primary)
             .map((span) => span.text)
             .join(),
         sentence,
@@ -171,8 +307,8 @@ void main() {
       expect(
         spans
             .where((span) =>
-                span.style?.backgroundColor == colors.primaryContainer &&
-                span.style?.color == colors.primary)
+                span.style?.backgroundColor == colors.primary &&
+                span.style?.color == colors.onPrimary)
             .map((span) => span.text)
             .join(),
         word,

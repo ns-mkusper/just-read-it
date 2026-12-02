@@ -68,6 +68,50 @@ void main() {
     );
   });
 
+  testWidgets('scroll follows the reading position across the document',
+      (tester) async {
+    final text =
+        '${List.generate(100, (i) => 'Line $i contains some words.').join(' ')} FinalDestination here.';
+    final speech = _ControllableSpeechService();
+    final handler = TtsAudioHandler(player: _FakeAudioPlayerController());
+    final container = ProviderContainer(overrides: [
+      ttsServiceProvider.overrideWith((ref) => speech.bind(ref)),
+      audioHandlerProvider.overrideWithValue(Future.value(handler)),
+    ]);
+    addTearDown(container.dispose);
+    await tester.pumpWidget(UncontrolledProviderScope(
+      container: container,
+      child: MaterialApp(home: PlayerScreen(text: text)),
+    ));
+    await _pumpUntilFound(
+        tester, find.byKey(const Key('player.highlight.rich_text')));
+    final boundaries = computeWordBoundaries(text);
+    final target = boundaries.indexWhere((boundary) =>
+        text.substring(boundary.start, boundary.end) == 'FinalDestination');
+    expect(target, greaterThan(0));
+    await speech.seekToWord(target);
+    await tester.pumpAndSettle();
+    final paragraph = tester.renderObject<RenderParagraph>(
+      find.byKey(const Key('player.highlight.rich_text')),
+    );
+    final boundary = boundaries[target];
+    final box = paragraph
+        .getBoxesForSelection(
+          TextSelection(baseOffset: boundary.start, extentOffset: boundary.end),
+        )
+        .first
+        .toRect();
+    expect(
+      tester
+          .getRect(find.byKey(const Key('player.highlight.text')))
+          .contains(paragraph.localToGlobal(box.center)),
+      isTrue,
+    );
+    await _tapWord(tester, text, 'FinalDestination');
+    await tester.pumpAndSettle();
+    expect(speech.seekRequests, contains(target));
+  });
+
   testWidgets('real Flite timings drive audio seek', (tester) async {
     const text = 'A supercalifragilisticexpialidocious word is quite long.';
     final container = ProviderContainer();
@@ -128,12 +172,13 @@ void _expectCurrentWord(WidgetTester tester, String word) {
 void _expectSentenceBackground(WidgetTester tester, String sentence) {
   final finder = find.byKey(const Key('player.highlight.rich_text'));
   final richText = tester.widget<RichText>(finder);
-  final background =
-      Theme.of(tester.element(finder)).colorScheme.primaryContainer;
+  final colors = Theme.of(tester.element(finder)).colorScheme;
   final spans = (richText.text as TextSpan).children!.cast<TextSpan>();
   expect(
     spans
-        .where((span) => span.style?.backgroundColor == background)
+        .where((span) =>
+            span.style?.backgroundColor == colors.primaryContainer ||
+            span.style?.backgroundColor == colors.primary)
         .map((span) => span.text)
         .join(),
     sentence,
@@ -158,8 +203,8 @@ void _collectHighlightedWords(
   ColorScheme colors,
 ) {
   if (span is TextSpan) {
-    if (span.style?.backgroundColor == colors.primaryContainer &&
-        span.style?.color == colors.primary &&
+    if (span.style?.backgroundColor == colors.primary &&
+        span.style?.color == colors.onPrimary &&
         span.text != null) {
       activeWords.add(span.text!);
     }

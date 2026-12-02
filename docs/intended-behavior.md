@@ -6,7 +6,10 @@ claim that the behavior is already implemented. Linked issues track the work.
 ## Reading and seeking
 
 - By default, highlight the sentence that is being read. Give the current word
-  a distinct color within that sentence.
+  a distinctly contrasting highlight within that sentence, with readable text.
+- Automatically scroll to keep the current spoken position visible as playback
+  moves through the text, including when the sentence changes.
+- Track visual contrast and automatic scrolling in [issue #20](https://github.com/ns-mkusper/just-read-it/issues/20).
 - Keep the highlighted sentence and word in sync with the spoken audio. A tap
   on a word should seek playback to that word.
 - Target at least 99% of word highlights and word seeks within 120 ms of the

@@ -406,7 +406,8 @@ class _HighlightedTextState extends State<_HighlightedText> {
   @override
   void didUpdateWidget(covariant _HighlightedText oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.revealPosition != widget.revealPosition) {
+    if (oldWidget.revealPosition != widget.revealPosition ||
+        oldWidget.activeIndex != widget.activeIndex) {
       WidgetsBinding.instance.addPostFrameCallback((_) => _revealActiveWord());
     }
   }
@@ -432,19 +433,19 @@ class _HighlightedTextState extends State<_HighlightedText> {
       TextSelection(baseOffset: boundary.start, extentOffset: boundary.end),
     );
     if (boxes.isEmpty) return;
-    final offset = viewport
-        .getOffsetToReveal(
-          paragraph,
-          0.0,
-          rect: boxes.first.toRect(),
-        )
-        .offset
-        .clamp(
-          _scrollController.position.minScrollExtent,
-          _scrollController.position.maxScrollExtent,
-        )
+    final position = _scrollController.position;
+    final rect = boxes.first.toRect();
+    final topOffset =
+        viewport.getOffsetToReveal(paragraph, 0.0, rect: rect).offset;
+    final bottomOffset =
+        viewport.getOffsetToReveal(paragraph, 1.0, rect: rect).offset;
+    final current = position.pixels;
+    if (current >= bottomOffset && current <= topOffset) return;
+    final target = current < bottomOffset ? bottomOffset : topOffset;
+    final offset = target
+        .clamp(position.minScrollExtent, position.maxScrollExtent)
         .toDouble();
-    _scrollController.jumpTo(offset);
+    if (offset != current) _scrollController.jumpTo(offset);
   }
 
   void _handleTapUp(TapUpDetails details) {
@@ -532,10 +533,14 @@ class _HighlightedTextState extends State<_HighlightedText> {
         spans.add(TextSpan(
           text: widget.text.substring(start, partEnd),
           style: TextStyle(
-            backgroundColor: inSentence ? colors.primaryContainer : null,
-            color: inSentence
-                ? (active ? colors.primary : colors.onPrimaryContainer)
-                : (word ? colors.primary : null),
+            backgroundColor: active
+                ? colors.primary
+                : (inSentence ? colors.primaryContainer : null),
+            color: active
+                ? colors.onPrimary
+                : (inSentence
+                    ? colors.onPrimaryContainer
+                    : (word ? colors.primary : null)),
             fontWeight: active ? FontWeight.bold : null,
           ),
         ));

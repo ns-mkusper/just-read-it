@@ -408,7 +408,7 @@ class TtsService implements SpeechService {
         },
       );
       final wav = _parsePcmWav(await file.readAsBytes(), file.path);
-      final duration = await _wavDuration(file);
+      final duration = wav.duration;
       final sampleRate = response?['sampleRate'];
       final rawRanges = response?['ranges'];
       final ranges = <AndroidSpeechRange>[];
@@ -621,7 +621,7 @@ class TtsService implements SpeechService {
   }) async {
     if (_ref.read(ttsStopSignalProvider) != stopSignal) return Duration.zero;
     _ref.read(ttsStatusProvider.notifier).state = 'Starting media player...';
-    final duration = await _wavDuration(generated);
+    final duration = await wavDuration(generated);
     final totalDuration = _estimateFullDuration(
       totalChars: fullText.length,
       firstChunkChars: firstChunkText.length,
@@ -658,7 +658,7 @@ class TtsService implements SpeechService {
   }) async {
     if (_ref.read(ttsStopSignalProvider) != stopSignal) return;
     _ref.read(ttsStatusProvider.notifier).state = 'Starting media player...';
-    final duration = await _wavDuration(generated);
+    final duration = await wavDuration(generated);
     final audioHandler = await _ref.read(audioHandlerProvider);
     if (_ref.read(ttsStopSignalProvider) != stopSignal) return;
     audioHandler.setPlaybackDesired(_ref.read(playbackDesiredProvider));
@@ -700,7 +700,7 @@ class TtsService implements SpeechService {
         debugPrint('Skipping empty synthesized queue chunk $chunkNumber.');
         continue;
       }
-      final chunkDuration = await _wavDuration(chunkFile);
+      final chunkDuration = await wavDuration(chunkFile);
       if (_ref.read(ttsStopSignalProvider) != stopSignal) {
         if (await chunkFile.exists()) await chunkFile.delete();
         return;
@@ -759,14 +759,14 @@ class TtsService implements SpeechService {
       voice,
     );
     if (_ref.read(ttsStopSignalProvider) != stopSignal) return;
-    final firstFile = await _writePcmWav(
+    final firstFile = await writePcmWav(
       firstChunk.pcmBytes,
       firstChunk.sampleRate,
       File(
         '${cacheDir.path}/just_read_it_flite_start_${DateTime.now().microsecondsSinceEpoch}.wav',
       ),
     );
-    final firstDuration = await _wavDuration(firstFile);
+    final firstDuration = await wavDuration(firstFile);
     final totalDuration = _estimateFullDuration(
       totalChars: text.length,
       firstChunkChars: chunks.first.length,
@@ -922,25 +922,6 @@ class TtsService implements SpeechService {
     );
   }
 
-  Future<File> _writePcmWav(
-    Uint8List pcmBytes,
-    int sampleRate,
-    File output,
-  ) async {
-    final bytes = BytesBuilder(copy: false)
-      ..add(
-        _wavHeader(
-          dataLength: pcmBytes.length,
-          sampleRate: sampleRate,
-          channels: 1,
-          bitsPerSample: 16,
-        ),
-      )
-      ..add(pcmBytes);
-    await output.writeAsBytes(bytes.takeBytes(), flush: true);
-    return output;
-  }
-
   Future<void> _synthesizeAndAppendRustChunks(
     List<String> chunks,
     Directory cacheDir, {
@@ -962,7 +943,7 @@ class TtsService implements SpeechService {
         const bridge.EngineBackend.flite(),
         voice,
       );
-      final file = await _writePcmWav(
+      final file = await writePcmWav(
         audio.pcmBytes,
         audio.sampleRate,
         File(
@@ -973,7 +954,7 @@ class TtsService implements SpeechService {
         if (await file.exists()) await file.delete();
         return;
       }
-      final duration = await _wavDuration(file);
+      final duration = await wavDuration(file);
       if (_ref.read(ttsStopSignalProvider) != stopSignal) {
         if (await file.exists()) await file.delete();
         return;
@@ -990,19 +971,6 @@ class TtsService implements SpeechService {
         'durationMs=${duration.inMilliseconds}',
       );
     }
-  }
-
-  Future<Duration> _wavDuration(File file) async {
-    final bytes = await file.readAsBytes();
-    if (bytes.length >= 44 && String.fromCharCodes(bytes.take(4)) == 'RIFF') {
-      final data = ByteData.sublistView(bytes);
-      final byteRate = data.getUint32(28, Endian.little);
-      final dataLength = data.getUint32(40, Endian.little);
-      if (byteRate > 0) {
-        return Duration(milliseconds: (dataLength / byteRate * 1000).round());
-      }
-    }
-    return const Duration(seconds: 1);
   }
 
   void _attachTextTimeline(
@@ -1274,6 +1242,24 @@ List<String> splitPlatformTtsText(
 }
 
 @visibleForTesting
+Future<File> writePcmWav(
+    Uint8List pcmBytes, int sampleRate, File output) async {
+  if (pcmBytes.length.isOdd) {
+    throw StateError('16-bit PCM audio has an incomplete sample.');
+  }
+  final bytes = BytesBuilder(copy: false)
+    ..add(_wavHeader(
+      dataLength: pcmBytes.length,
+      sampleRate: sampleRate,
+      channels: 1,
+      bitsPerSample: 16,
+    ))
+    ..add(pcmBytes);
+  await output.writeAsBytes(bytes.takeBytes(), flush: true);
+  return output;
+}
+
+@visibleForTesting
 Future<File> stitchWavFiles(List<File> inputs, File output) async {
   if (inputs.isEmpty) {
     throw ArgumentError.value(inputs, 'inputs', 'must not be empty');
@@ -1282,6 +1268,7 @@ Future<File> stitchWavFiles(List<File> inputs, File output) async {
   int? sampleRate;
   int? channels;
   int? bitsPerSample;
+  int? format;
   var totalDataLength = 0;
 
   for (final input in inputs) {
@@ -1290,7 +1277,9 @@ Future<File> stitchWavFiles(List<File> inputs, File output) async {
     sampleRate ??= info.sampleRate;
     channels ??= info.channels;
     bitsPerSample ??= info.bitsPerSample;
-    if (info.sampleRate != sampleRate ||
+    format ??= info.format;
+    if (info.format != format ||
+        info.sampleRate != sampleRate ||
         info.channels != channels ||
         info.bitsPerSample != bitsPerSample) {
       throw StateError('Cannot stitch WAV files with different formats.');
@@ -1306,47 +1295,103 @@ Future<File> stitchWavFiles(List<File> inputs, File output) async {
       sampleRate: sampleRate!,
       channels: channels!,
       bitsPerSample: bitsPerSample!,
+      format: format!,
     ),
   );
   for (final part in pcmParts) {
     out.add(part);
   }
+  if (totalDataLength.isOdd) out.addByte(0);
   await output.writeAsBytes(out.takeBytes(), flush: true);
   return output;
 }
 
+@visibleForTesting
+Future<Duration> wavDuration(File file) async =>
+    _parsePcmWav(await file.readAsBytes(), file.path).duration;
+
 _PcmWav _parsePcmWav(Uint8List bytes, String label) {
-  if (bytes.length < 44 || ascii.decode(bytes.sublist(0, 4)) != 'RIFF') {
+  if (bytes.length < 12 ||
+      ascii.decode(bytes.sublist(0, 4), allowInvalid: true) != 'RIFF') {
     throw StateError('$label is not a RIFF WAV file.');
   }
-  if (ascii.decode(bytes.sublist(8, 12)) != 'WAVE') {
+  if (ascii.decode(bytes.sublist(8, 12), allowInvalid: true) != 'WAVE') {
     throw StateError('$label is not a WAVE file.');
   }
   final data = ByteData.sublistView(bytes);
-  final channels = data.getUint16(22, Endian.little);
-  final sampleRate = data.getUint32(24, Endian.little);
-  final bitsPerSample = data.getUint16(34, Endian.little);
+  final riffEnd = 8 + data.getUint32(4, Endian.little);
+  if (riffEnd < 12 || riffEnd > bytes.length) {
+    throw StateError('$label has a truncated RIFF chunk.');
+  }
+  int? channels;
+  int? sampleRate;
+  int? bitsPerSample;
+  int? blockAlign;
+  int? format;
+  Uint8List? pcmBytes;
 
   var offset = 12;
-  while (offset + 8 <= bytes.length) {
-    final chunkId = ascii.decode(bytes.sublist(offset, offset + 4));
+  while (offset < riffEnd) {
+    if (riffEnd - offset < 8) {
+      throw StateError('$label has a truncated chunk header.');
+    }
+    final chunkId = data.getUint32(offset, Endian.big);
     final chunkLength = data.getUint32(offset + 4, Endian.little);
     final chunkStart = offset + 8;
     final chunkEnd = chunkStart + chunkLength;
-    if (chunkEnd > bytes.length) {
-      throw StateError('$label has a truncated $chunkId chunk.');
+    final next = chunkEnd + (chunkLength.isOdd ? 1 : 0);
+    if (next > riffEnd) {
+      throw StateError('$label has a truncated WAV chunk or padding.');
     }
-    if (chunkId == 'data') {
-      return _PcmWav(
-        sampleRate: sampleRate,
-        channels: channels,
-        bitsPerSample: bitsPerSample,
-        pcmBytes: Uint8List.fromList(bytes.sublist(chunkStart, chunkEnd)),
-      );
+    if (chunkId == 0x666d7420) {
+      if (sampleRate != null ||
+          chunkLength < 16 ||
+          (chunkLength > 16 &&
+              (chunkLength < 18 ||
+                  data.getUint16(chunkStart + 16, Endian.little) >
+                      chunkLength - 18))) {
+        throw StateError('$label has an invalid fmt chunk.');
+      }
+      format = data.getUint16(chunkStart, Endian.little);
+      channels = data.getUint16(chunkStart + 2, Endian.little);
+      sampleRate = data.getUint32(chunkStart + 4, Endian.little);
+      final byteRate = data.getUint32(chunkStart + 8, Endian.little);
+      blockAlign = data.getUint16(chunkStart + 12, Endian.little);
+      bitsPerSample = data.getUint16(chunkStart + 14, Endian.little);
+      if ((format != 1 && format != 3) ||
+          (format == 3 && bitsPerSample != 32 && bitsPerSample != 64) ||
+          channels == 0 ||
+          sampleRate == 0 ||
+          bitsPerSample == 0 ||
+          blockAlign != channels * ((bitsPerSample + 7) ~/ 8) ||
+          byteRate != sampleRate * blockAlign) {
+        throw StateError('$label has an unsupported or invalid PCM format.');
+      }
+    } else if (chunkId == 0x64617461) {
+      if (pcmBytes != null) {
+        throw StateError('$label has multiple data chunks.');
+      }
+      pcmBytes = Uint8List.fromList(bytes.sublist(chunkStart, chunkEnd));
     }
-    offset = chunkEnd + (chunkLength.isOdd ? 1 : 0);
+    offset = next;
   }
-  throw StateError('$label has no data chunk.');
+  if (format == null ||
+      sampleRate == null ||
+      channels == null ||
+      bitsPerSample == null ||
+      blockAlign == null ||
+      pcmBytes == null ||
+      pcmBytes.isEmpty ||
+      pcmBytes.length % blockAlign != 0) {
+    throw StateError('$label has missing or invalid PCM audio.');
+  }
+  return _PcmWav(
+    format: format,
+    sampleRate: sampleRate,
+    channels: channels,
+    bitsPerSample: bitsPerSample,
+    pcmBytes: pcmBytes,
+  );
 }
 
 Uint8List _wavHeader({
@@ -1354,22 +1399,35 @@ Uint8List _wavHeader({
   required int sampleRate,
   required int channels,
   required int bitsPerSample,
+  int format = 1,
 }) {
-  final bytesPerSample = bitsPerSample ~/ 8;
-  final header = ByteData(44);
+  final bytesPerSample = (bitsPerSample + 7) ~/ 8;
+  final isFloat = format == 3;
+  final header = ByteData(isFloat ? 58 : 44);
   header.setUint32(0, 0x52494646, Endian.big);
-  header.setUint32(4, 36 + dataLength, Endian.little);
+  header.setUint32(
+      4,
+      header.lengthInBytes - 8 + dataLength + (dataLength.isOdd ? 1 : 0),
+      Endian.little);
   header.setUint32(8, 0x57415645, Endian.big);
   header.setUint32(12, 0x666d7420, Endian.big);
-  header.setUint32(16, 16, Endian.little);
-  header.setUint16(20, 1, Endian.little);
+  header.setUint32(16, isFloat ? 18 : 16, Endian.little);
+  header.setUint16(20, format, Endian.little);
   header.setUint16(22, channels, Endian.little);
   header.setUint32(24, sampleRate, Endian.little);
   header.setUint32(28, sampleRate * channels * bytesPerSample, Endian.little);
   header.setUint16(32, channels * bytesPerSample, Endian.little);
   header.setUint16(34, bitsPerSample, Endian.little);
-  header.setUint32(36, 0x64617461, Endian.big);
-  header.setUint32(40, dataLength, Endian.little);
+  if (isFloat) {
+    header.setUint16(36, 0, Endian.little);
+    header.setUint32(38, 0x66616374, Endian.big);
+    header.setUint32(42, 4, Endian.little);
+    header.setUint32(
+        46, dataLength ~/ (channels * bytesPerSample), Endian.little);
+  }
+  final dataOffset = isFloat ? 50 : 36;
+  header.setUint32(dataOffset, 0x64617461, Endian.big);
+  header.setUint32(dataOffset + 4, dataLength, Endian.little);
   return header.buffer.asUint8List();
 }
 
@@ -1390,16 +1448,24 @@ class _RustPcmAudio {
 
 class _PcmWav {
   const _PcmWav({
+    required this.format,
     required this.sampleRate,
     required this.channels,
     required this.bitsPerSample,
     required this.pcmBytes,
   });
 
+  final int format;
   final int sampleRate;
   final int channels;
   final int bitsPerSample;
   final Uint8List pcmBytes;
+
+  Duration get duration {
+    final frames = pcmBytes.length ~/ (channels * ((bitsPerSample + 7) ~/ 8));
+    return Duration(
+        microseconds: (frames * 1000000 + sampleRate ~/ 2) ~/ sampleRate);
+  }
 }
 
 const _fallbackSampleRate = 16000;
