@@ -9,6 +9,9 @@ claim that the behavior is already implemented. Linked issues track the work.
   a distinct color within that sentence.
 - Keep the highlighted sentence and word in sync with the spoken audio. A tap
   on a word should seek playback to that word.
+- Target at least 99% of word highlights and word seeks within 120 ms of the
+  corresponding spoken word. Measure against the audio, rather than treating
+  the app's own timing estimates as ground truth. Keep playback responsive.
 - Track synchronization and word seeking in [issue #12](https://github.com/ns-mkusper/just-read-it/issues/12).
 
 ## Stop

@@ -65,11 +65,14 @@ List<WordCue> alignChunkWordCues({
   required List<List<SpokenWordTiming>> timings,
 }) {
   final result = List<WordCue>.of(cues);
+  final cuesByChunk = <int, List<WordCue>>{};
+  for (final cue in cues) {
+    cuesByChunk.putIfAbsent(cue.chunkIndex, () => []).add(cue);
+  }
   for (var chunkIndex = 0;
       chunkIndex < chunks.length && chunkIndex < timings.length;
       chunkIndex++) {
-    final chunkCues =
-        cues.where((cue) => cue.chunkIndex == chunkIndex).toList();
+    final chunkCues = cuesByChunk[chunkIndex] ?? const <WordCue>[];
     final boundaries = computeWordBoundaries(chunks[chunkIndex]);
     if (chunkCues.isEmpty || chunkCues.length != boundaries.length) continue;
     final starts = <Duration>[];

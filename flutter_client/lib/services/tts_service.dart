@@ -5,6 +5,7 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_tts/flutter_tts.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path_provider/path_provider.dart';
@@ -12,6 +13,7 @@ import 'package:just_read_it/api.dart' as bridge;
 
 import '../services/model_repository.dart';
 import '../services/text_analysis.dart';
+import 'android_tts_timing.dart';
 import 'audio_handler.dart';
 import 'bridge_service.dart';
 import 'tts_preferences_repository.dart';
@@ -205,6 +207,9 @@ class TtsService implements SpeechService {
   Set<int> _accuratelyTimedChunks = const {};
   int _currentTimelineChunk = 0;
   Completer<void>? _pendingSeekCancellation;
+  Future<void> _androidSynthesisTail = Future<void>.value();
+  static const _androidTimingChannel =
+      MethodChannel('just_read_it/android_tts_timing');
 
   void _cancelPendingSeek() {
     final cancellation = _pendingSeekCancellation;
@@ -298,7 +303,12 @@ class TtsService implements SpeechService {
 
     switch (voice.backend) {
       case TtsEngineBackend.androidSystem:
-        await _speakWithPlatformTts(text, voice, playbackConfig, stopSignal);
+        if (Platform.isAndroid) {
+          await _speakWithAndroidTimedTts(
+              text, voice, playbackConfig, stopSignal);
+        } else {
+          await _speakWithPlatformTts(text, voice, playbackConfig, stopSignal);
+        }
       case TtsEngineBackend.fliteClassic:
         await _speakWithChunkedRustFlite(
           text,
@@ -308,6 +318,158 @@ class TtsService implements SpeechService {
         );
       case TtsEngineBackend.piper:
         await _speakWithRustEngine(text, voice, playbackConfig, stopSignal);
+    }
+  }
+
+  Future<void> _speakWithAndroidTimedTts(
+    String text,
+    VoiceSelection voice,
+    TtsConfig config,
+    int stopSignal,
+  ) async {
+    final chunks =
+        splitFliteText(text, maxChars: _platformStartupChunkMaxChars);
+    if (chunks.isEmpty) return;
+    final cacheDir = await getTemporaryDirectory();
+    final firstFile = File(
+      '${cacheDir.path}/just_read_it_android_${DateTime.now().microsecondsSinceEpoch}_0.wav',
+    );
+    _ref.read(ttsStatusProvider.notifier).state =
+        'Preparing instant playback...';
+    late final _AndroidSynthesizedChunk first;
+    try {
+      first =
+          await _synthesizeAndroidChunk(chunks.first, firstFile, voice, config);
+    } on MissingPluginException {
+      if (_ref.read(ttsStopSignalProvider) == stopSignal) {
+        await _speakWithPlatformTts(text, voice, config, stopSignal);
+      }
+      return;
+    }
+    if (_ref.read(ttsStopSignalProvider) != stopSignal) return;
+    final handler = await _ref.read(audioHandlerProvider);
+    if (_ref.read(ttsStopSignalProvider) != stopSignal) return;
+    final totalDuration = _estimateFullDuration(
+      totalChars: text.length,
+      firstChunkChars: chunks.first.length,
+      firstDuration: first.duration,
+    );
+    _alignedChunks = chunks;
+    _alignedTimings = [first.timings];
+    _attachChunkedTextTimeline(text, chunks, totalDuration, handler);
+    _ref.read(wordChunkDurationsProvider.notifier).state = [first.duration];
+    _refreshChunkedWordCues();
+    handler.setPlaybackDesired(_ref.read(playbackDesiredProvider));
+    await handler.playFileQueue(firstFile,
+        duration: first.duration,
+        totalDuration: totalDuration,
+        speed: config.rate);
+    if (_ref.read(ttsStopSignalProvider) != stopSignal) return;
+    _ref.read(ttsStatusProvider.notifier).state =
+        'Playing chunk 1 of ${chunks.length}';
+    const disableBackgroundQueue = bool.fromEnvironment(
+      'JRI_DISABLE_BACKGROUND_TTS_QUEUE',
+    );
+    if (!disableBackgroundQueue) {
+      unawaited(_appendAndroidTimedChunks(
+        chunks,
+        cacheDir,
+        voice,
+        config,
+        stopSignal,
+        handler,
+      ));
+    }
+  }
+
+  Future<_AndroidSynthesizedChunk> _synthesizeAndroidChunk(
+    String text,
+    File file,
+    VoiceSelection voice,
+    TtsConfig config,
+  ) async {
+    final previous = _androidSynthesisTail;
+    final done = Completer<void>();
+    _androidSynthesisTail = done.future;
+    try {
+      await previous;
+      final response =
+          await _androidTimingChannel.invokeMapMethod<String, dynamic>(
+        'synthesize',
+        {
+          'text': text,
+          'path': file.path,
+          'locale': voice.androidVoiceLocale,
+          'voiceName': voice.androidVoiceName,
+          'pitch': config.pitch.clamp(0.5, 2.0),
+        },
+      );
+      final wav = _parsePcmWav(await file.readAsBytes(), file.path);
+      final duration = await _wavDuration(file);
+      final sampleRate = response?['sampleRate'];
+      final rawRanges = response?['ranges'];
+      final ranges = <AndroidSpeechRange>[];
+      if (rawRanges is List) {
+        for (final item in rawRanges) {
+          if (item is! Map ||
+              item['start'] is! int ||
+              item['end'] is! int ||
+              item['frame'] is! int) {
+            ranges.clear();
+            break;
+          }
+          ranges.add(AndroidSpeechRange(
+              item['start'] as int, item['end'] as int, item['frame'] as int));
+        }
+      }
+      final timings = sampleRate is int && sampleRate == wav.sampleRate
+          ? androidWordTimings(
+              text: text,
+              ranges: ranges,
+              sampleRate: sampleRate,
+              duration: duration)
+          : <SpokenWordTiming>[];
+      return _AndroidSynthesizedChunk(duration, timings);
+    } finally {
+      done.complete();
+    }
+  }
+
+  Future<void> _appendAndroidTimedChunks(
+    List<String> chunks,
+    Directory cacheDir,
+    VoiceSelection voice,
+    TtsConfig config,
+    int stopSignal,
+    TtsAudioHandler handler,
+  ) async {
+    for (var index = 1; index < chunks.length; index++) {
+      if (_ref.read(ttsStopSignalProvider) != stopSignal) return;
+      final file = File(
+        '${cacheDir.path}/just_read_it_android_${DateTime.now().microsecondsSinceEpoch}_$index.wav',
+      );
+      try {
+        final chunk =
+            await _synthesizeAndroidChunk(chunks[index], file, voice, config);
+        if (_ref.read(ttsStopSignalProvider) != stopSignal) {
+          if (await file.exists()) await file.delete();
+          return;
+        }
+        _ref.read(wordChunkDurationsProvider.notifier).state = [
+          ..._ref.read(wordChunkDurationsProvider),
+          chunk.duration,
+        ];
+        _alignedTimings = [..._alignedTimings, chunk.timings];
+        _refreshChunkedWordCues();
+        await handler.appendFileToQueue(file);
+      } catch (error) {
+        debugPrint('Android speech chunk ${index + 1} failed: $error');
+        if (_ref.read(ttsStopSignalProvider) == stopSignal) {
+          _ref.read(ttsStatusProvider.notifier).state =
+              'Could not prepare audio chunk ${index + 1}.';
+        }
+        return;
+      }
     }
   }
 
@@ -1208,6 +1370,13 @@ Uint8List _wavHeader({
   header.setUint32(36, 0x64617461, Endian.big);
   header.setUint32(40, dataLength, Endian.little);
   return header.buffer.asUint8List();
+}
+
+class _AndroidSynthesizedChunk {
+  const _AndroidSynthesizedChunk(this.duration, this.timings);
+
+  final Duration duration;
+  final List<SpokenWordTiming> timings;
 }
 
 class _RustPcmAudio {

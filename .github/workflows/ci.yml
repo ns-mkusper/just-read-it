@@ -191,26 +191,9 @@ jobs:
         run: flutter create --platforms=android --project-name just_read_it .
       - name: Flutter pub get
         run: flutter pub get
-      - name: Patch Android audio service activity
+      - name: Configure Android audio service
         run: |
-          MAIN_ACTIVITY=$(find android/app/src/main -name MainActivity.kt -o -name MainActivity.java | head -1)
-          if [ -z "$MAIN_ACTIVITY" ]; then
-            echo "MainActivity not found" >&2
-            exit 1
-          fi
-          if [[ "$MAIN_ACTIVITY" == *.kt ]]; then
-            cat > "$MAIN_ACTIVITY" <<'KOTLIN'
-          package com.example.just_read_it
-
-          class MainActivity : com.ryanheise.audioservice.AudioServiceActivity()
-          KOTLIN
-          else
-            cat > "$MAIN_ACTIVITY" <<'JAVA'
-          package com.example.just_read_it;
-
-          public class MainActivity extends com.ryanheise.audioservice.AudioServiceActivity {}
-          JAVA
-          fi
+          test -f android/app/src/main/kotlin/com/example/just_read_it/MainActivity.kt
           python3 - <<'PY'
           from pathlib import Path
 

@@ -40,6 +40,38 @@ void main() {
       );
     });
 
+    test('aligns 4000 words across 100 chunks within 30ms on average', () {
+      final chunks = List.filled(100, List.filled(40, 'word').join(' '));
+      final timings = chunks.map((chunk) {
+        final boundaries = computeWordBoundaries(chunk);
+        return [
+          for (final boundary in boundaries)
+            SpokenWordTiming(
+              textStart: boundary.start,
+              textEnd: boundary.end,
+              start: Duration(milliseconds: boundary.index * 100),
+              end: Duration(milliseconds: (boundary.index + 1) * 100),
+            ),
+        ];
+      }).toList();
+      final cues = buildChunkedWordCues(
+        chunkWordCounts: List.filled(100, 40),
+        chunkDurations: List.filled(100, const Duration(seconds: 4)),
+        fallbackTotalDuration: const Duration(seconds: 400),
+      );
+      const runs = 20;
+      final watch = Stopwatch()..start();
+      for (var i = 0; i < runs; i++) {
+        expect(
+            alignChunkWordCues(cues: cues, chunks: chunks, timings: timings)
+                .length,
+            4000);
+      }
+      final averageMs = watch.elapsedMicroseconds / runs / 1000;
+      expect(averageMs, lessThan(30),
+          reason: 'Alignment averaged $averageMs ms');
+    });
+
     test('wordIndexForPosition resolves under 800µs', () {
       final cues = buildWordCues(4000, const Duration(minutes: 5));
       final sw = Stopwatch()..start();

@@ -123,6 +123,12 @@ run_long_markdown_drive_with_background_controls
 
 flutter drive \
   --driver=test_driver/integration_test.dart \
+  --target=integration_test/android_timing_test.dart \
+  -d emulator-5554 \
+  >> build/screenshots/flutter-run.log 2>&1
+
+flutter drive \
+  --driver=test_driver/integration_test.dart \
   --target=integration_test/word_seek_highlight_test.dart \
   -d emulator-5554 \
   >> build/screenshots/flutter-run.log 2>&1
