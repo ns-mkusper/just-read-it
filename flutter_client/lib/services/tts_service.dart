@@ -40,6 +40,8 @@ final wordTimelineFallbackDurationProvider =
     StateProvider<Duration>((ref) => Duration.zero);
 final ttsStatusProvider = StateProvider<String>((ref) => 'Idle');
 final ttsStopSignalProvider = StateProvider<int>((ref) => 0);
+final ttsCancelSeekSignalProvider = StateProvider<int>((ref) => 0);
+final playbackDesiredProvider = StateProvider<bool>((ref) => true);
 
 class TtsConfig {
   const TtsConfig({required this.voice, this.rate = 1.0, this.pitch = 1.0});
@@ -145,16 +147,59 @@ abstract class SpeechService {
 class TtsService implements SpeechService {
   TtsService(this._ref) {
     _ref.onDispose(() {
+      _disposed = true;
       _cancelPendingSeek();
       _positionSub?.cancel();
+      _userStopSub?.cancel();
+      _playbackIntentSub?.cancel();
     });
     _ref.listen<int>(ttsStopSignalProvider, (previous, next) {
       if (previous != next) _cancelPendingSeek();
     });
+    _ref.listen<int>(ttsCancelSeekSignalProvider, (previous, next) {
+      if (previous != next) _cancelPendingSeek();
+    });
+    unawaited(_ref.read(audioHandlerProvider).then((handler) {
+      if (!_disposed) {
+        _audioHandler = handler;
+        _playbackIntentSub = handler.playbackIntentChanges.listen((desired) {
+          if (!_disposed && _ref.read(playbackDesiredProvider) != desired) {
+            _ref.read(playbackDesiredProvider.notifier).state = desired;
+          }
+        });
+        _userStopSub = handler.userStopRequests.listen((_) {
+          _cancelPendingSeek();
+          if (!_disposed) {
+            _ref.read(playbackDesiredProvider.notifier).state = false;
+          }
+        });
+      }
+    }).catchError((Object err) {
+      debugPrint('Stop listener setup failed: $err');
+    }));
+    _ref.listen<bool>(playbackDesiredProvider, (previous, next) {
+      final handler = _audioHandler;
+      if (handler != null) {
+        handler.setPlaybackDesired(next);
+      } else {
+        unawaited(_ref.read(audioHandlerProvider).then((handler) {
+          if (!_disposed && _ref.read(playbackDesiredProvider) == next) {
+            _audioHandler = handler;
+            handler.setPlaybackDesired(next);
+          }
+        }).catchError((Object err) {
+          debugPrint('Playback intent update failed: $err');
+        }));
+      }
+    });
   }
 
   final Ref _ref;
+  bool _disposed = false;
+  TtsAudioHandler? _audioHandler;
   StreamSubscription<Duration>? _positionSub;
+  StreamSubscription<void>? _userStopSub;
+  StreamSubscription<bool>? _playbackIntentSub;
   List<String> _alignedChunks = const [];
   List<List<SpokenWordTiming>> _alignedTimings = const [];
   Set<int> _accuratelyTimedChunks = const {};
@@ -205,6 +250,7 @@ class TtsService implements SpeechService {
       await audioHandler.seekToWordTarget(
         target.position,
         chunkIndex: target.chunkIndex,
+        isCancelled: () => cancellation.isCompleted,
       );
       if (!cancellation.isCompleted) {
         _ref.read(currentWordIndexProvider.notifier).state = clampedWordIndex;
@@ -228,20 +274,25 @@ class TtsService implements SpeechService {
       return;
     }
     _cancelPendingSeek();
-    final stopSignal = _ref.read(ttsStopSignalProvider);
+    _audioHandler?.invalidatePendingSource();
+    final stopSignal = ++_ref.read(ttsStopSignalProvider.notifier).state;
     _alignedChunks = const [];
     _alignedTimings = const [];
     _accuratelyTimedChunks = const {};
     _currentTimelineChunk = 0;
     _ref.read(wordTimingApproximateProvider.notifier).state = false;
     _ref.read(ttsStatusProvider.notifier).state = 'Preparing audio...';
-    unawaited(_ref.read(audioHandlerProvider));
+    final initialHandler = await _ref.read(audioHandlerProvider);
+    if (_ref.read(ttsStopSignalProvider) != stopSignal) return;
+    _audioHandler = initialHandler;
+    initialHandler.invalidatePendingSource();
 
     final repo = _ref.read(modelRepositoryProvider);
     final config = _ref.read(ttsConfigProvider);
     final notifier = _ref.read(ttsConfigProvider.notifier);
 
     var voice = await repo.ensureSelectionReady(config.voice);
+    if (_ref.read(ttsStopSignalProvider) != stopSignal) return;
     notifier.hydrateVoice(voice);
     final playbackConfig = _ref.read(ttsConfigProvider);
 
@@ -289,6 +340,7 @@ class TtsService implements SpeechService {
     }
 
     final maxInputLength = await _platformMaxInputLength(flutterTts);
+    if (_ref.read(ttsStopSignalProvider) != stopSignal) return;
     final fullChunks = splitPlatformTtsText(text, maxChars: maxInputLength);
     if (fullChunks.isEmpty) return;
 
@@ -338,10 +390,7 @@ class TtsService implements SpeechService {
         if (size <= 44) {
           throw StateError('System TTS produced empty WAV chunk $index.');
         }
-        if (_ref.read(ttsStopSignalProvider) != stopSignal) {
-          _ref.read(ttsStatusProvider.notifier).state = 'Stopped';
-          return;
-        }
+        if (_ref.read(ttsStopSignalProvider) != stopSignal) return;
         chunkFiles.add(chunkFile);
         if (lowLatencyStartup && index == 0) {
           await _playInitialPlatformQueueFile(
@@ -353,6 +402,7 @@ class TtsService implements SpeechService {
             status: 'Playing chunk 1 of $advertisedChunkCount',
             stopSignal: stopSignal,
           );
+          if (_ref.read(ttsStopSignalProvider) != stopSignal) return;
           debugPrint(
             'JRI_TTS_FIRST_AUDIO_READY_MS=${startupTimer.elapsedMilliseconds} '
             'chars=${chunks[index].length} totalChars=${text.length}',
@@ -404,10 +454,7 @@ class TtsService implements SpeechService {
     required String status,
     required int stopSignal,
   }) async {
-    if (_ref.read(ttsStopSignalProvider) != stopSignal) {
-      _ref.read(ttsStatusProvider.notifier).state = 'Stopped';
-      return Duration.zero;
-    }
+    if (_ref.read(ttsStopSignalProvider) != stopSignal) return Duration.zero;
     _ref.read(ttsStatusProvider.notifier).state = 'Starting media player...';
     final duration = await _wavDuration(generated);
     final totalDuration = _estimateFullDuration(
@@ -416,17 +463,15 @@ class TtsService implements SpeechService {
       firstDuration: duration,
     );
     final audioHandler = await _ref.read(audioHandlerProvider);
+    if (_ref.read(ttsStopSignalProvider) != stopSignal) return Duration.zero;
+    audioHandler.setPlaybackDesired(_ref.read(playbackDesiredProvider));
     await audioHandler.playFileQueue(
       generated,
       duration: duration,
       totalDuration: totalDuration,
       speed: config.rate,
     );
-    if (_ref.read(ttsStopSignalProvider) != stopSignal) {
-      await audioHandler.stop();
-      _ref.read(ttsStatusProvider.notifier).state = 'Stopped';
-      return Duration.zero;
-    }
+    if (_ref.read(ttsStopSignalProvider) != stopSignal) return Duration.zero;
     _ref.read(ttsStatusProvider.notifier).state = status;
     _attachChunkedTextTimeline(
       fullText,
@@ -446,23 +491,18 @@ class TtsService implements SpeechService {
     required String status,
     required int stopSignal,
   }) async {
-    if (_ref.read(ttsStopSignalProvider) != stopSignal) {
-      _ref.read(ttsStatusProvider.notifier).state = 'Stopped';
-      return;
-    }
+    if (_ref.read(ttsStopSignalProvider) != stopSignal) return;
     _ref.read(ttsStatusProvider.notifier).state = 'Starting media player...';
     final duration = await _wavDuration(generated);
     final audioHandler = await _ref.read(audioHandlerProvider);
+    if (_ref.read(ttsStopSignalProvider) != stopSignal) return;
+    audioHandler.setPlaybackDesired(_ref.read(playbackDesiredProvider));
     await audioHandler.playFile(
       generated,
       duration: duration,
       speed: config.rate,
     );
-    if (_ref.read(ttsStopSignalProvider) != stopSignal) {
-      await audioHandler.stop();
-      _ref.read(ttsStatusProvider.notifier).state = 'Stopped';
-      return;
-    }
+    if (_ref.read(ttsStopSignalProvider) != stopSignal) return;
     _ref.read(ttsStatusProvider.notifier).state = status;
     _attachTextTimeline(text, duration, audioHandler);
   }
@@ -478,8 +518,11 @@ class TtsService implements SpeechService {
     for (var index = 0; index < chunks.length; index++) {
       if (_ref.read(ttsStopSignalProvider) != stopSignal) return;
       final chunkNumber = index + 2;
-      _ref.read(ttsStatusProvider.notifier).state =
-          'Preparing audio chunk $chunkNumber of $totalChunks...';
+      if (_ref.read(ttsStatusProvider) != 'Stopped' &&
+          _ref.read(ttsStatusProvider) != 'Paused') {
+        _ref.read(ttsStatusProvider.notifier).state =
+            'Preparing audio chunk $chunkNumber of $totalChunks...';
+      }
       final chunkFile = File(
         '${cacheDir.path}/just_read_it_tts_queue_${DateTime.now().microsecondsSinceEpoch}_$index.wav',
       );
@@ -493,6 +536,10 @@ class TtsService implements SpeechService {
         continue;
       }
       final chunkDuration = await _wavDuration(chunkFile);
+      if (_ref.read(ttsStopSignalProvider) != stopSignal) {
+        if (await chunkFile.exists()) await chunkFile.delete();
+        return;
+      }
       final durations = List<Duration>.from(
         _ref.read(wordChunkDurationsProvider),
       )..add(chunkDuration);
@@ -503,7 +550,8 @@ class TtsService implements SpeechService {
         'JRI_TTS_BUFFERED_CHUNK=$chunkNumber/$totalChunks '
         'durationMs=${chunkDuration.inMilliseconds}',
       );
-      if (_ref.read(ttsStatusProvider) != 'Paused') {
+      if (_ref.read(ttsStatusProvider) != 'Paused' &&
+          _ref.read(ttsStatusProvider) != 'Stopped') {
         _ref.read(ttsStatusProvider.notifier).state =
             'Playing chunk $chunkNumber of $totalChunks';
       }
@@ -530,6 +578,7 @@ class TtsService implements SpeechService {
     int stopSignal,
   ) async {
     await initializeTtsBridge();
+    if (_ref.read(ttsStopSignalProvider) != stopSignal) return;
     final chunks =
         splitFliteText(text, maxChars: _platformStartupChunkMaxChars);
     if (chunks.isEmpty) return;
@@ -544,6 +593,7 @@ class TtsService implements SpeechService {
       const bridge.EngineBackend.flite(),
       voice,
     );
+    if (_ref.read(ttsStopSignalProvider) != stopSignal) return;
     final firstFile = await _writePcmWav(
       firstChunk.pcmBytes,
       firstChunk.sampleRate,
@@ -558,21 +608,19 @@ class TtsService implements SpeechService {
       firstDuration: firstDuration,
     );
     final audioHandler = await _ref.read(audioHandlerProvider);
+    if (_ref.read(ttsStopSignalProvider) != stopSignal) return;
     _attachChunkedTextTimeline(text, chunks, totalDuration, audioHandler);
     _ref.read(wordChunkDurationsProvider.notifier).state = [firstDuration];
     _alignedTimings = [firstChunk.wordTimings];
     _refreshChunkedWordCues();
+    audioHandler.setPlaybackDesired(_ref.read(playbackDesiredProvider));
     await audioHandler.playFileQueue(
       firstFile,
       duration: firstDuration,
       totalDuration: totalDuration,
       speed: config.rate,
     );
-    if (_ref.read(ttsStopSignalProvider) != stopSignal) {
-      await audioHandler.stop();
-      _ref.read(ttsStatusProvider.notifier).state = 'Stopped';
-      return;
-    }
+    if (_ref.read(ttsStopSignalProvider) != stopSignal) return;
     _ref.read(ttsStatusProvider.notifier).state =
         'Playing chunk 1 of ${chunks.length}';
     debugPrint(
@@ -598,6 +646,7 @@ class TtsService implements SpeechService {
     int stopSignal,
   ) async {
     await initializeTtsBridge();
+    if (_ref.read(ttsStopSignalProvider) != stopSignal) return;
     final backend = switch (voice.backend) {
       TtsEngineBackend.fliteClassic => const bridge.EngineBackend.flite(),
       TtsEngineBackend.piper => bridge.EngineBackend.piper(
@@ -637,7 +686,9 @@ class TtsService implements SpeechService {
     } catch (err, stack) {
       debugPrint('TTS stream failed: $err');
       debugPrintStack(stackTrace: stack);
-      _ref.read(currentWordIndexProvider.notifier).state = 0;
+      if (_ref.read(ttsStopSignalProvider) == stopSignal) {
+        _ref.read(currentWordIndexProvider.notifier).state = 0;
+      }
       rethrow;
     }
 
@@ -653,22 +704,17 @@ class TtsService implements SpeechService {
       '${resolvedRate}Hz using voice ${voice.id} (${voice.backend}).',
     );
 
-    if (_ref.read(ttsStopSignalProvider) != stopSignal) {
-      _ref.read(ttsStatusProvider.notifier).state = 'Stopped';
-      return;
-    }
+    if (_ref.read(ttsStopSignalProvider) != stopSignal) return;
     _ref.read(ttsStatusProvider.notifier).state = 'Starting media player...';
     final audioHandler = await _ref.read(audioHandlerProvider);
+    if (_ref.read(ttsStopSignalProvider) != stopSignal) return;
+    audioHandler.setPlaybackDesired(_ref.read(playbackDesiredProvider));
     final duration = await audioHandler.playPcm(
       pcmBytes,
       resolvedRate,
       speed: config.rate,
     );
-    if (_ref.read(ttsStopSignalProvider) != stopSignal) {
-      await audioHandler.stop();
-      _ref.read(ttsStatusProvider.notifier).state = 'Stopped';
-      return;
-    }
+    if (_ref.read(ttsStopSignalProvider) != stopSignal) return;
     _ref.read(ttsStatusProvider.notifier).state = 'Playing';
     _attachTextTimeline(text, duration, audioHandler);
   }
@@ -741,8 +787,11 @@ class TtsService implements SpeechService {
     for (var index = 0; index < chunks.length; index++) {
       if (_ref.read(ttsStopSignalProvider) != stopSignal) return;
       final chunkNumber = index + 2;
-      _ref.read(ttsStatusProvider.notifier).state =
-          'Preparing audio chunk $chunkNumber of $totalChunks...';
+      if (_ref.read(ttsStatusProvider) != 'Stopped' &&
+          _ref.read(ttsStatusProvider) != 'Paused') {
+        _ref.read(ttsStatusProvider.notifier).state =
+            'Preparing audio chunk $chunkNumber of $totalChunks...';
+      }
       final audio = await _synthesizeRustPcm(
         chunks[index],
         const bridge.EngineBackend.flite(),
@@ -760,6 +809,10 @@ class TtsService implements SpeechService {
         return;
       }
       final duration = await _wavDuration(file);
+      if (_ref.read(ttsStopSignalProvider) != stopSignal) {
+        if (await file.exists()) await file.delete();
+        return;
+      }
       final durations = List<Duration>.from(
         _ref.read(wordChunkDurationsProvider),
       )..add(duration);

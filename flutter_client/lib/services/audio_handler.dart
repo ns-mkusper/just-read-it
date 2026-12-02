@@ -115,6 +115,45 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
   MediaItem? _currentItem;
   ConcatenatingAudioSource? _activePlaylist;
   final _queueChanges = StreamController<void>.broadcast(sync: true);
+  final _userStopRequests = StreamController<void>.broadcast(sync: true);
+  final _playbackIntentChanges = StreamController<bool>.broadcast(sync: true);
+
+  Stream<void> get userStopRequests => _userStopRequests.stream;
+  Stream<bool> get playbackIntentChanges => _playbackIntentChanges.stream;
+  bool _playbackDesired = true;
+  int _sourceGeneration = 0;
+  bool _sourceInvalidated = false;
+  int _consecutiveStops = 0;
+  Future<void> _sourceSetup = Future<void>.value();
+  Future<void> _positionOperations = Future<void>.value();
+
+  Future<T> _queuePosition<T>(Future<T> Function() action) {
+    final next = _positionOperations.then((_) => action());
+    _positionOperations =
+        next.then<void>((_) {}, onError: (Object _, StackTrace __) {});
+    return next;
+  }
+
+  bool get playbackDesired => _playbackDesired;
+
+  void resetStopSequence() => _consecutiveStops = 0;
+
+  void invalidatePendingSource() {
+    _sourceGeneration++;
+    _sourceInvalidated = true;
+    setPlaybackDesired(false, notify: false);
+  }
+
+  void setPlaybackDesired(bool desired, {bool notify = true}) {
+    final changed = _playbackDesired != desired;
+    _playbackDesired = desired;
+    if (changed && notify) _playbackIntentChanges.add(desired);
+    if (!desired && _player.playing) {
+      unawaited(_player.pause().catchError((Object error) {
+        debugPrint('Immediate playback pause failed: $error');
+      }));
+    }
+  }
 
   Future<Duration> playPcm(
     Uint8List pcmBytes,
@@ -177,17 +216,28 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
 
   Future<void> appendFileToQueue(File file) async {
     final playlist = _activePlaylist;
+    final generation = _sourceGeneration;
     if (playlist == null) return;
     await playlist.add(AudioSource.uri(file.uri));
+    if (generation != _sourceGeneration) return;
     debugPrint('JRI_PLAYLIST_CHUNK_APPENDED count=${playlist.children.length}');
-    if (_player.processingState == ProcessingState.completed &&
-        _player.currentIndex != null) {
-      await _player.seek(Duration.zero, index: playlist.children.length - 1);
-      unawaited(_player.play());
-      debugPrint(
-        'JRI_PLAYLIST_RESUMED_AFTER_BUFFER_GAP index=${playlist.children.length - 1}',
-      );
-    }
+    await _queuePosition(() async {
+      if (_playbackDesired &&
+          generation == _sourceGeneration &&
+          identical(_activePlaylist, playlist) &&
+          _player.processingState == ProcessingState.completed &&
+          _player.currentIndex != null) {
+        await _player.seek(Duration.zero, index: playlist.children.length - 1);
+        if (_playbackDesired &&
+            generation == _sourceGeneration &&
+            identical(_activePlaylist, playlist)) {
+          unawaited(_player.play());
+          debugPrint(
+            'JRI_PLAYLIST_RESUMED_AFTER_BUFFER_GAP index=${playlist.children.length - 1}',
+          );
+        }
+      }
+    });
     _queueChanges.add(null);
   }
 
@@ -199,33 +249,52 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
     Uint8List? playbackExportBytes,
     File? playbackExportFile,
   }) async {
-    _activePlaylist = source is ConcatenatingAudioSource ? source : null;
-    _queueChanges.add(null);
-    _currentItem = MediaItem(
-      id: id,
-      album: 'Just Read It',
-      title: 'Read-Aloud Playback',
-      duration: duration,
-    );
-    mediaItem.add(_currentItem);
+    final generation = ++_sourceGeneration;
+    _sourceInvalidated = true;
+    final setup = _sourceSetup.then((_) async {
+      await _positionOperations;
+      if (generation != _sourceGeneration) return;
+      _activePlaylist = source is ConcatenatingAudioSource ? source : null;
+      resetStopSequence();
+      _queueChanges.add(null);
+      _currentItem = MediaItem(
+        id: id,
+        album: 'Just Read It',
+        title: 'Read-Aloud Playback',
+        duration: duration,
+      );
+      mediaItem.add(_currentItem);
 
-    await _player.stop();
-    await _player.setSpeed(speed.clamp(0.5, 3.0));
-    await _player.setAudioSource(source);
-    unawaited(_player.play());
-    await _waitForNativePlaybackStarted(duration);
+      await _player.stop();
+      if (generation != _sourceGeneration) return;
+      await _player.setSpeed(speed.clamp(0.5, 3.0));
+      if (generation != _sourceGeneration) return;
+      await _player.setAudioSource(source);
+      if (generation != _sourceGeneration) return;
+      _sourceInvalidated = false;
+      if (_playbackDesired) unawaited(_player.play());
+    });
+    _sourceSetup = setup.catchError((Object _) {});
+    await setup;
+    if (generation != _sourceGeneration) return;
+    if (_playbackDesired) {
+      await _waitForNativePlaybackStarted(duration, generation);
+    }
+    if (generation != _sourceGeneration) return;
     await _exportPlaybackAudioIfRequested(
       sourceFile: playbackExportFile,
       sourceBytes: playbackExportBytes,
     );
   }
 
-  Future<void> _waitForNativePlaybackStarted(Duration duration) async {
+  Future<void> _waitForNativePlaybackStarted(
+      Duration duration, int generation) async {
     final requiredProgress = duration < const Duration(seconds: 1)
         ? const Duration(milliseconds: 100)
         : const Duration(milliseconds: 500);
     final deadline = DateTime.now().add(const Duration(seconds: 15));
     while (DateTime.now().isBefore(deadline)) {
+      if (!_playbackDesired || generation != _sourceGeneration) return;
       if (_player.playing && _player.position >= requiredProgress) {
         debugPrint(
           'JRI_PLAYBACK_STARTED position=${_player.position.inMilliseconds}ms '
@@ -291,37 +360,82 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
 
   @override
   Future<void> play() async {
+    setPlaybackDesired(true);
     debugPrint('JRI_AUDIO_HANDLER_PLAY_REQUEST');
-    if (_player.processingState == ProcessingState.completed) {
-      await _player.seek(Duration.zero);
-    }
-    await _player.play();
+    await _queuePosition(() async {
+      resetStopSequence();
+      if (!_playbackDesired || _sourceInvalidated) return;
+      if (_player.processingState == ProcessingState.completed) {
+        await _player.seek(Duration.zero);
+      }
+      if (_playbackDesired) {
+        unawaited(_player.play().catchError((Object error) {
+          debugPrint('Playback start failed: $error');
+        }));
+      }
+    });
   }
 
   @override
   Future<void> pause() {
+    setPlaybackDesired(false);
     debugPrint('JRI_AUDIO_HANDLER_PAUSE_REQUEST');
     return _player.pause();
   }
 
-  @override
-  Future<void> stop() async {
-    final seekIndex = _activePlaylist == null ? null : 0;
-    await _player.pause();
-    await _player.seek(Duration.zero, index: seekIndex);
-    _activePlaylist = null;
-    _queueChanges.add(null);
-    await _player.stop();
-    debugPrint('JRI_PLAYBACK_STOPPED');
-    playbackState.add(playbackState.value.copyWith(
-      playing: false,
-      processingState: AudioProcessingState.idle,
-      updatePosition: Duration.zero,
-    ));
+  /// A block is the current queued audio chunk; a single-file source has one.
+  /// A second consecutive Stop rewinds to the beginning of the document.
+  Future<int> stopForUser({int? preferredChunk}) async {
+    setPlaybackDesired(false);
+    _userStopRequests.add(null);
+    final requestedChunk = preferredChunk ?? _player.currentIndex;
+    return _queuePosition(() async {
+      await _player.pause();
+      final index = _activePlaylist == null
+          ? null
+          : (_consecutiveStops > 0 ? 0 : (requestedChunk ?? 0));
+      await _player.seek(Duration.zero, index: index);
+      if ((index != null && _player.currentIndex != index) ||
+          _player.position > const Duration(milliseconds: 100)) {
+        throw StateError('The player could not rewind to the requested block.');
+      }
+      _consecutiveStops = (_consecutiveStops + 1).clamp(0, 2);
+      return index ?? 0;
+    });
   }
 
   @override
-  Future<void> seek(Duration position) => _player.seek(position);
+  Future<void> stop() async {
+    await stopForUser();
+  }
+
+  /// Release the source for session replacement or teardown.
+  Future<void> hardStop() async {
+    resetStopSequence();
+    _sourceGeneration++;
+    _sourceInvalidated = true;
+    _playbackDesired = false;
+    await _queuePosition(() async {
+      final seekIndex = _activePlaylist == null ? null : 0;
+      await _player.pause();
+      await _player.seek(Duration.zero, index: seekIndex);
+      _activePlaylist = null;
+      _queueChanges.add(null);
+      await _player.stop();
+      debugPrint('JRI_PLAYBACK_STOPPED');
+      playbackState.add(playbackState.value.copyWith(
+        playing: false,
+        processingState: AudioProcessingState.idle,
+        updatePosition: Duration.zero,
+      ));
+    });
+  }
+
+  @override
+  Future<void> seek(Duration position) {
+    resetStopSequence();
+    return _player.seek(position);
+  }
 
   bool isWordChunkAvailable(int? chunkIndex) {
     final playlist = _activePlaylist;
@@ -352,16 +466,28 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
     }
   }
 
-  Future<void> seekToWordTarget(Duration position, {int? chunkIndex}) {
-    final playlist = _activePlaylist;
-    if (playlist == null) {
-      return _player.seek(position);
-    }
-    final seekIndex = chunkIndex ?? _player.currentIndex ?? 0;
-    if (seekIndex < 0 || seekIndex >= playlist.children.length) {
-      throw StateError('Audio for the selected word is still buffering.');
-    }
-    return _player.seek(position, index: seekIndex);
+  Future<void> seekToWordTarget(
+    Duration position, {
+    int? chunkIndex,
+    bool Function()? isCancelled,
+  }) {
+    final generation = _sourceGeneration;
+    return _queuePosition(() async {
+      if (generation != _sourceGeneration || (isCancelled?.call() ?? false)) {
+        return;
+      }
+      resetStopSequence();
+      final playlist = _activePlaylist;
+      if (playlist == null) {
+        await _player.seek(position);
+        return;
+      }
+      final seekIndex = chunkIndex ?? _player.currentIndex ?? 0;
+      if (seekIndex < 0 || seekIndex >= playlist.children.length) {
+        throw StateError('Audio for the selected word is still buffering.');
+      }
+      await _player.seek(position, index: seekIndex);
+    });
   }
 
   @override

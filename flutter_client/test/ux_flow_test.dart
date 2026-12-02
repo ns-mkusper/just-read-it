@@ -348,15 +348,15 @@ void main() {
     expect(find.text('Stopped'), findsOneWidget);
   });
 
-  testWidgets('stop button updates to play before native stop completes',
+  testWidgets('stop button updates to play before native pause completes',
       (tester) async {
-    final stopCompleter = Completer<void>();
+    final pauseCompleter = Completer<void>();
     await _pumpApp(
       tester,
       tempDir,
       speech,
       audioHandler: TtsAudioHandler(
-        player: _FakeAudioPlayerController(stopCompleter: stopCompleter),
+        player: _FakeAudioPlayerController(pauseCompleter: pauseCompleter),
       ),
     );
     await tester.enterText(
@@ -378,10 +378,107 @@ void main() {
 
     expect(find.text('Play'), findsOneWidget);
     expect(find.text('Stopped'), findsOneWidget);
-    expect(stopCompleter.isCompleted, isFalse);
+    expect(pauseCompleter.isCompleted, isFalse);
 
-    stopCompleter.complete();
+    pauseCompleter.complete();
     await tester.pump();
+  });
+
+  testWidgets('consecutive Stops rewind the current block then the document',
+      (tester) async {
+    _setSurface(tester, const Size(390, 844));
+    const text = 'First second third fourth.';
+    final blocker = Completer<void>();
+    final player = _FakeAudioPlayerController(pauseCompleter: blocker);
+    final handler = TtsAudioHandler(player: player);
+    final first = File('${tempDir.path}/first.wav')..writeAsBytesSync([0]);
+    final second = File('${tempDir.path}/second.wav')..writeAsBytesSync([0]);
+    await handler.playFileQueue(first,
+        duration: const Duration(seconds: 4),
+        totalDuration: const Duration(seconds: 8));
+    await handler.appendFileToQueue(second);
+    player.currentIndexValue = 1;
+    player.positionValue = const Duration(seconds: 2);
+    player.seekIndexes.clear();
+    final container = ProviderContainer(overrides: [
+      ttsServiceProvider.overrideWithValue(speech),
+      ttsPreferencesRepositoryProvider.overrideWithValue(
+        TtsPreferencesRepository(directory: tempDir),
+      ),
+      audioHandlerProvider.overrideWithValue(Future.value(handler)),
+    ]);
+    addTearDown(container.dispose);
+    container.read(wordBoundariesProvider.notifier).state =
+        computeWordBoundaries(text);
+    container.read(wordCuesProvider.notifier).state = buildChunkedWordCues(
+      chunkWordCounts: [2, 2],
+      chunkDurations: [const Duration(seconds: 4), const Duration(seconds: 4)],
+      fallbackTotalDuration: const Duration(seconds: 8),
+    );
+    container.read(currentWordIndexProvider.notifier).state = 3;
+    await tester.pumpWidget(UncontrolledProviderScope(
+      container: container,
+      child: const MaterialApp(home: PlayerScreen(text: text)),
+    ));
+    await tester.pump();
+
+    await tester.tap(find.byKey(const Key('player.stop')));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('player.stop')));
+    await tester.pump();
+    expect(container.read(currentWordIndexProvider), 3,
+        reason: 'Do not claim a rewind before the player has moved');
+    expect(find.text('Play'), findsOneWidget);
+    blocker.complete();
+    await tester.pump();
+    await tester.pump();
+    expect(player.seekIndexes, [1, 0]);
+    expect(player.currentIndexValue, 0);
+    expect(container.read(currentWordIndexProvider), 0);
+    expect(find.text('Word 1 of 4'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('player.pause')));
+    await tester.pump();
+    expect(player.currentIndexValue, 0);
+    expect(player.playingValue, isTrue);
+
+    player.currentIndexValue = 1;
+    await tester.tap(find.byKey(const Key('player.stop')));
+    await tester.pump();
+    await tester.pump();
+    expect(player.seekIndexes.last, 1,
+        reason: 'Play resets the consecutive-Stop sequence');
+    final paragraph = tester.renderObject<RenderParagraph>(
+      find.byKey(const Key('player.highlight.rich_text')),
+    );
+    final lastWord = computeWordBoundaries(text).last;
+    final wordBox = paragraph
+        .getBoxesForSelection(TextSelection(
+          baseOffset: lastWord.start,
+          extentOffset: lastWord.end,
+        ))
+        .first
+        .toRect();
+    await tester.tapAt(paragraph.localToGlobal(wordBox.center));
+    await tester.pump();
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('player.stop')));
+    await tester.pump();
+    await tester.pump();
+    expect(player.seekIndexes.last, 1,
+        reason: 'Tapping a word resets the consecutive-Stop sequence');
+
+    player.currentIndexValue = 1;
+    player.positionValue = const Duration(seconds: 2);
+    player.ignoreSeek = true;
+    container.read(currentWordIndexProvider.notifier).state = 3;
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('player.stop')));
+    await tester.pump();
+    await tester.pump();
+    expect(container.read(currentWordIndexProvider), 3,
+        reason: 'An ignored native rewind must not show word 1');
+    expect(find.textContaining('Playback stop failed:'), findsOneWidget);
+    expect(find.text('Paused'), findsOneWidget);
   });
 
   testWidgets('changing playback speed updates the active audio player',
@@ -566,10 +663,14 @@ Future<void> _pumpApp(
 }
 
 class _FakeAudioPlayerController implements AudioPlayerController {
-  _FakeAudioPlayerController({this.stopCompleter});
+  _FakeAudioPlayerController({this.pauseCompleter});
 
-  final Completer<void>? stopCompleter;
+  final Completer<void>? pauseCompleter;
   final speedChanges = <double>[];
+  final seekIndexes = <int?>[];
+  var currentIndexValue = 0;
+  var positionValue = Duration.zero;
+  var ignoreSeek = false;
   var playingValue = true;
   @override
   Stream<PlaybackEvent> get playbackEventStream =>
@@ -585,13 +686,13 @@ class _FakeAudioPlayerController implements AudioPlayerController {
   Stream<bool> get playingStream => const Stream<bool>.empty();
 
   @override
-  Duration get position => Duration.zero;
+  Duration get position => positionValue;
 
   @override
   Duration get bufferedPosition => Duration.zero;
 
   @override
-  int? get currentIndex => 0;
+  int? get currentIndex => currentIndexValue;
 
   @override
   bool get playing => playingValue;
@@ -605,17 +706,18 @@ class _FakeAudioPlayerController implements AudioPlayerController {
   @override
   Future<void> play() async {
     playingValue = true;
+    positionValue = const Duration(seconds: 1);
   }
 
   @override
   Future<void> pause() async {
     playingValue = false;
+    await pauseCompleter?.future;
   }
 
   @override
   Future<void> stop() async {
     playingValue = false;
-    await stopCompleter?.future;
   }
 
   @override
@@ -627,7 +729,12 @@ class _FakeAudioPlayerController implements AudioPlayerController {
   Future<void> setAudioSource(AudioSource source) async {}
 
   @override
-  Future<void> seek(Duration position, {int? index}) async {}
+  Future<void> seek(Duration position, {int? index}) async {
+    if (ignoreSeek) return;
+    positionValue = position;
+    if (index != null) currentIndexValue = index;
+    seekIndexes.add(index);
+  }
 }
 
 class _RecordingSpeechService implements SpeechService {

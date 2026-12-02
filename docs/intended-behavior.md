@@ -13,12 +13,14 @@ claim that the behavior is already implemented. Linked issues track the work.
 
 ## Stop
 
-- On the first press of Stop, stop playback and return to the current block.
-  Visually indicate the resulting reading position.
+- On the first press of Stop, stop playback and return to the start of the
+  current audio block. Visually indicate the resulting reading position. A block
+  is a queued audio chunk; a single audio file is one block.
 - On a second consecutive press of Stop, return to the beginning of the text.
-  Show the same position in the audio and the text.
-- Track this behavior in [issue #19](https://github.com/ns-mkusper/just-read-it/issues/19).
-  The block boundary, visual treatment, and timing rules still need to be defined.
+  Show the same position in the audio and the text. When Play is pressed next,
+  audio must begin at the start of the text, not at the previous block.
+- A consecutive press means another Stop before Play or a word seek, with no
+  time limit. Track this behavior in [issue #19](https://github.com/ns-mkusper/just-read-it/issues/19).
 
 ## Markdown read-aloud
 

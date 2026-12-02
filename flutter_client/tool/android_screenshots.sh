@@ -145,6 +145,17 @@ for marker in JRI_FLITE_FIDELITY_VALIDATED JRI_FLITE_LATER_CHUNK_SEEK_VALIDATED 
   fi
 done
 
+flutter drive \
+  --driver=test_driver/integration_test.dart \
+  --target=integration_test/stop_reset_test.dart \
+  -d emulator-5554 \
+  >> build/screenshots/flutter-run.log 2>&1
+
+if ! grep -q "JRI_DOUBLE_STOP_RESUME_VALIDATED" build/screenshots/flutter-run.log; then
+  echo "Double Stop and resume validation did not complete" >&2
+  exit 1
+fi
+
 if ! grep -q "JRI_LONG_DOC_FULL_TEXT_PLAYBACK_VALIDATED" build/screenshots/flutter-run.log; then
   echo "Full long markdown playback was not validated" >&2
   exit 1

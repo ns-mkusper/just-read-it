@@ -69,7 +69,7 @@ void main() {
         debugPrint(
             'JRI_FLITE_TRACKING_SPEED_${speed}X_WORDS=${observed.toSet().length}');
       }
-      await handler.stop();
+      await handler.hardStop();
       debugPrint('JRI_FLITE_FIDELITY_VALIDATED');
 
       final longText = List.filled(
@@ -116,7 +116,7 @@ void main() {
           position: position + const Duration(milliseconds: 120),
           cues: updatedCues);
       expect(active, inInclusiveRange(before, after));
-      await handler.stop();
+      await handler.hardStop();
       debugPrint('JRI_FLITE_LATER_CHUNK_SEEK_VALIDATED');
       debugPrint('JRI_FLITE_CHUNK_TRANSITION_VALIDATED');
     });

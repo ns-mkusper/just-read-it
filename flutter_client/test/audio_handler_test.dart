@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -161,6 +162,331 @@ void main() {
     expect(container.read(currentWordIndexProvider), 0);
   });
 
+  test('block Stop cancels a pending seek without stopping synthesis',
+      () async {
+    final player = _FakeAudioPlayerController();
+    final handler = TtsAudioHandler(player: player);
+    final dir = await Directory.systemTemp.createTemp('jri_cancel_block_seek_');
+    addTearDown(() => dir.delete(recursive: true));
+    final file = File('${dir.path}/first.wav')..writeAsBytesSync([0]);
+    await handler.playFileQueue(file,
+        duration: const Duration(seconds: 1),
+        totalDuration: const Duration(seconds: 2));
+    final container = ProviderContainer(overrides: [
+      audioHandlerProvider.overrideWithValue(Future.value(handler)),
+    ]);
+    addTearDown(container.dispose);
+    container.read(wordBoundariesProvider.notifier).state =
+        computeWordBoundaries('one two');
+    container.read(wordCuesProvider.notifier).state = buildChunkedWordCues(
+      chunkWordCounts: [1, 1],
+      chunkDurations: [const Duration(seconds: 1), const Duration(seconds: 1)],
+      fallbackTotalDuration: const Duration(seconds: 2),
+    );
+    final pending = container.read(ttsServiceProvider).seekToWord(1);
+    await Future<void>.delayed(Duration.zero);
+    container.read(ttsCancelSeekSignalProvider.notifier).state++;
+    await pending;
+    expect(container.read(ttsStopSignalProvider), 0);
+    expect(player.seekCalls, isEmpty);
+  });
+
+  test('native Stop cancels a pending word seek', () async {
+    final player = _FakeAudioPlayerController();
+    final handler = TtsAudioHandler(player: player);
+    final dir = await Directory.systemTemp.createTemp('jri_remote_stop_');
+    addTearDown(() => dir.delete(recursive: true));
+    final file = File('${dir.path}/first.wav')..writeAsBytesSync([0]);
+    await handler.playFileQueue(file,
+        duration: const Duration(seconds: 1),
+        totalDuration: const Duration(seconds: 2));
+    final container = ProviderContainer(overrides: [
+      audioHandlerProvider.overrideWithValue(Future.value(handler)),
+    ]);
+    addTearDown(container.dispose);
+    container.read(wordBoundariesProvider.notifier).state =
+        computeWordBoundaries('one two');
+    container.read(wordCuesProvider.notifier).state = buildChunkedWordCues(
+      chunkWordCounts: [1, 1],
+      chunkDurations: [const Duration(seconds: 1), const Duration(seconds: 1)],
+      fallbackTotalDuration: const Duration(seconds: 2),
+    );
+    final pending = container.read(ttsServiceProvider).seekToWord(1);
+    await Future<void>.delayed(Duration.zero);
+    await handler.stop();
+    await pending;
+    expect(player.seekCalls.last.index, 0);
+    expect(container.read(playbackDesiredProvider), isFalse);
+  });
+
+  test('block rewind keeps the queue and supports a second reset', () async {
+    final player = _FakeAudioPlayerController();
+    final handler = TtsAudioHandler(player: player);
+    final dir = await Directory.systemTemp.createTemp('jri_block_stop_');
+    addTearDown(() => dir.delete(recursive: true));
+    final first = File('${dir.path}/first.wav')..writeAsBytesSync([0]);
+    final second = File('${dir.path}/second.wav')..writeAsBytesSync([0]);
+    await handler.playFileQueue(first,
+        duration: const Duration(seconds: 1),
+        totalDuration: const Duration(seconds: 2));
+    await handler.appendFileToQueue(second);
+    player.currentIndexValue = 1;
+    expect(await handler.stopForUser(), 1);
+    expect(player.seekCalls.last.index, 1);
+    expect(await handler.stopForUser(), 0);
+    expect(player.seekCalls.last.index, 0);
+    expect(player.stopCalls, 1,
+        reason: 'Only source replacement should hard-stop');
+    await handler.seekToWordTarget(const Duration(milliseconds: 500),
+        chunkIndex: 1);
+    expect(player.seekCalls.last.index, 1,
+        reason: 'The queue remains seekable');
+  });
+
+  test('an ignored native rewind is reported instead of claiming success',
+      () async {
+    final player = _FakeAudioPlayerController();
+    final handler = TtsAudioHandler(player: player);
+    final dir = await Directory.systemTemp.createTemp('jri_ignored_stop_');
+    addTearDown(() => dir.delete(recursive: true));
+    final first = File('${dir.path}/first.wav')..writeAsBytesSync([0]);
+    final second = File('${dir.path}/second.wav')..writeAsBytesSync([0]);
+    await handler.playFileQueue(first,
+        duration: const Duration(seconds: 1),
+        totalDuration: const Duration(seconds: 2));
+    await handler.appendFileToQueue(second);
+    player.currentIndexValue = 1;
+    player.positionValue = const Duration(seconds: 2);
+    player.ignoreSeek = true;
+    await expectLater(handler.stopForUser(), throwsStateError);
+  });
+
+  test('stopping during source loading prevents autoplay', () async {
+    final player = _FakeAudioPlayerController();
+    final handler = TtsAudioHandler(player: player);
+    final dir = await Directory.systemTemp.createTemp('jri_stop_loading_');
+    addTearDown(() => dir.delete(recursive: true));
+    final file = File('${dir.path}/first.wav')..writeAsBytesSync([0]);
+    player.sourceGate = Completer<void>();
+    final started = handler.playFileQueue(file,
+        duration: const Duration(seconds: 1),
+        totalDuration: const Duration(seconds: 1));
+    await player.sourceStarted.future;
+    handler.setPlaybackDesired(false);
+    player.sourceGate!.complete();
+    await started.timeout(const Duration(seconds: 2));
+    expect(player.playCalls, 0);
+    expect(player.playing, isFalse);
+    await handler.stopForUser();
+    await handler.play();
+    expect(player.playCalls, 1);
+  });
+
+  test('a later Stop cancels a completed-state Play before it starts',
+      () async {
+    final player = _FakeAudioPlayerController();
+    final handler = TtsAudioHandler(player: player);
+    player.processingStateValue = ProcessingState.completed;
+    player.seekGate = Completer<void>();
+    final play = handler.play();
+    await player.seekStarted.future;
+    handler.setPlaybackDesired(false);
+    final stop = handler.stopForUser();
+    player.seekGate!.complete();
+    await play;
+    await stop;
+    expect(player.playCalls, 0);
+    expect(player.playing, isFalse);
+  });
+
+  test('Stop wins over an in-flight buffer-gap resume', () async {
+    final player = _FakeAudioPlayerController();
+    final handler = TtsAudioHandler(player: player);
+    final dir = await Directory.systemTemp.createTemp('jri_stop_gap_');
+    addTearDown(() => dir.delete(recursive: true));
+    final first = File('${dir.path}/first.wav')..writeAsBytesSync([0]);
+    final second = File('${dir.path}/second.wav')..writeAsBytesSync([0]);
+    await handler.playFileQueue(first,
+        duration: const Duration(seconds: 1),
+        totalDuration: const Duration(seconds: 2));
+    player.processingStateValue = ProcessingState.completed;
+    player.seekGate = Completer<void>();
+    final append = handler.appendFileToQueue(second);
+    await player.seekStarted.future;
+    handler.setPlaybackDesired(false);
+    final stop = handler.stopForUser();
+    player.seekGate!.complete();
+    await append;
+    expect(await stop, 0);
+    expect(player.currentIndexValue, 0);
+    expect(player.playCalls, 1, reason: 'The append must not restart playback');
+  });
+
+  test('a newer source cannot be replaced by a delayed older source', () async {
+    final player = _FakeAudioPlayerController();
+    final handler = TtsAudioHandler(player: player);
+    final dir = await Directory.systemTemp.createTemp('jri_replace_source_');
+    addTearDown(() => dir.delete(recursive: true));
+    final first = File('${dir.path}/first.wav')..writeAsBytesSync([0]);
+    final second = File('${dir.path}/second.wav')..writeAsBytesSync([0]);
+    player.sourceGate = Completer<void>();
+    final old = handler.playFileQueue(first,
+        duration: const Duration(seconds: 1),
+        totalDuration: const Duration(seconds: 1));
+    await player.sourceStarted.future;
+    final next = handler.playFileQueue(second,
+        duration: const Duration(seconds: 1),
+        totalDuration: const Duration(seconds: 1));
+    player.sourceGate!.complete();
+    await old;
+    await next;
+    expect(handler.mediaItem.value!.id, second.uri.toString());
+    expect(player.playCalls, 1);
+  });
+
+  test('native Stop follows the same two-press and Play reset rules', () async {
+    final player = _FakeAudioPlayerController();
+    final handler = TtsAudioHandler(player: player);
+    final dir = await Directory.systemTemp.createTemp('jri_native_stop_');
+    addTearDown(() => dir.delete(recursive: true));
+    final first = File('${dir.path}/first.wav')..writeAsBytesSync([0]);
+    final second = File('${dir.path}/second.wav')..writeAsBytesSync([0]);
+    await handler.playFileQueue(first,
+        duration: const Duration(seconds: 1),
+        totalDuration: const Duration(seconds: 2));
+    await handler.appendFileToQueue(second);
+    player.currentIndexValue = 1;
+    await handler.stop();
+    expect(player.currentIndexValue, 1);
+    await handler.play();
+    await handler.stop();
+    expect(player.currentIndexValue, 1);
+    await handler.stop();
+    expect(player.currentIndexValue, 0);
+  });
+
+  test('a new session invalidates an old source before it starts', () async {
+    final player = _FakeAudioPlayerController();
+    final handler = TtsAudioHandler(player: player);
+    final dir = await Directory.systemTemp.createTemp('jri_invalidate_source_');
+    addTearDown(() => dir.delete(recursive: true));
+    final file = File('${dir.path}/first.wav')..writeAsBytesSync([0]);
+    player.sourceGate = Completer<void>();
+    final old = handler.playFileQueue(file,
+        duration: const Duration(seconds: 1),
+        totalDuration: const Duration(seconds: 1));
+    await player.sourceStarted.future;
+    handler.invalidatePendingSource();
+    player.sourceGate!.complete();
+    await old;
+    expect(player.playCalls, 0);
+    expect(handler.isPlaying, isFalse);
+  });
+
+  test(
+      'native Play waits for a replacement source instead of playing the old one',
+      () async {
+    final player = _FakeAudioPlayerController();
+    final handler = TtsAudioHandler(player: player);
+    final dir = await Directory.systemTemp.createTemp('jri_invalidated_play_');
+    addTearDown(() => dir.delete(recursive: true));
+    final first = File('${dir.path}/first.wav')..writeAsBytesSync([0]);
+    final second = File('${dir.path}/second.wav')..writeAsBytesSync([0]);
+    await handler.playFileQueue(first,
+        duration: const Duration(seconds: 1),
+        totalDuration: const Duration(seconds: 1));
+    handler.invalidatePendingSource();
+    await handler.play();
+    expect(player.playCalls, 1,
+        reason: 'The invalidated audio must not restart');
+    await handler.playFileQueue(second,
+        duration: const Duration(seconds: 1),
+        totalDuration: const Duration(seconds: 1));
+    expect(player.playCalls, 2);
+    expect(handler.mediaItem.value!.id, second.uri.toString());
+  });
+
+  test('a queued old word seek cannot move a replacement source', () async {
+    final player = _FakeAudioPlayerController();
+    final handler = TtsAudioHandler(player: player);
+    final dir = await Directory.systemTemp.createTemp('jri_stale_seek_');
+    addTearDown(() => dir.delete(recursive: true));
+    final first = File('${dir.path}/first.wav')..writeAsBytesSync([0]);
+    final second = File('${dir.path}/second.wav')..writeAsBytesSync([0]);
+    await handler.playFileQueue(first,
+        duration: const Duration(seconds: 1),
+        totalDuration: const Duration(seconds: 1));
+    player.seekGate = Completer<void>();
+    final blocker = handler.seekToWordTarget(Duration.zero, chunkIndex: 0);
+    await player.seekStarted.future;
+    final stale =
+        handler.seekToWordTarget(const Duration(seconds: 9), chunkIndex: 0);
+    handler.invalidatePendingSource();
+    handler.setPlaybackDesired(true);
+    final replacement = handler.playFileQueue(second,
+        duration: const Duration(seconds: 1),
+        totalDuration: const Duration(seconds: 1));
+    player.seekGate!.complete();
+    await blocker;
+    await stale;
+    await replacement;
+    expect(player.seekCalls.map((call) => call.position),
+        isNot(contains(const Duration(seconds: 9))));
+    expect(handler.mediaItem.value!.id, second.uri.toString());
+  });
+
+  test('native Play resets the Stop sequence in transport order', () async {
+    final player = _FakeAudioPlayerController();
+    final handler = TtsAudioHandler(player: player);
+    final dir = await Directory.systemTemp.createTemp('jri_ordered_stop_');
+    addTearDown(() => dir.delete(recursive: true));
+    final first = File('${dir.path}/first.wav')..writeAsBytesSync([0]);
+    final second = File('${dir.path}/second.wav')..writeAsBytesSync([0]);
+    await handler.playFileQueue(first,
+        duration: const Duration(seconds: 1),
+        totalDuration: const Duration(seconds: 2));
+    await handler.appendFileToQueue(second);
+    player.currentIndexValue = 1;
+    player.seekGate = Completer<void>();
+    final firstStop = handler.stop();
+    await player.seekStarted.future;
+    final play = handler.play();
+    player.seekGate!.complete();
+    await firstStop;
+    await play;
+    await handler.stop();
+    expect(player.currentIndexValue, 1,
+        reason: 'Play between Stops should retain the current block');
+  });
+
+  test('native Stop then Play does not lose the Play intent', () async {
+    final player = _FakeAudioPlayerController();
+    final handler = TtsAudioHandler(player: player);
+    final dir = await Directory.systemTemp.createTemp('jri_native_intent_');
+    addTearDown(() => dir.delete(recursive: true));
+    final file = File('${dir.path}/first.wav')..writeAsBytesSync([0]);
+    await handler.playFileQueue(file,
+        duration: const Duration(seconds: 1),
+        totalDuration: const Duration(seconds: 1));
+    final container = ProviderContainer(overrides: [
+      audioHandlerProvider.overrideWithValue(Future.value(handler)),
+    ]);
+    addTearDown(container.dispose);
+    container.read(ttsServiceProvider);
+    await Future<void>.delayed(Duration.zero);
+    player.seekGate = Completer<void>();
+    final stop = handler.stop();
+    await player.seekStarted.future;
+    final play = handler.play();
+    expect(container.read(playbackDesiredProvider), isTrue);
+    handler.setPlaybackDesired(container.read(playbackDesiredProvider));
+    player.seekGate!.complete();
+    await stop;
+    await play;
+    expect(handler.playbackDesired, isTrue);
+    expect(player.playing, isTrue);
+  });
+
   test('stop rewinds queued playback to the first chunk before stopping',
       () async {
     final player = _FakeAudioPlayerController();
@@ -181,7 +507,7 @@ void main() {
     player.currentIndexValue = 1;
     player.stopCalls = 0;
 
-    await handler.stop();
+    await handler.hardStop();
 
     expect(player.seekCalls, hasLength(1));
     expect(player.seekCalls.single.position, Duration.zero);
@@ -196,7 +522,13 @@ class _FakeAudioPlayerController implements AudioPlayerController {
 
   var pauseCalls = 0;
   var failSeek = false;
+  var ignoreSeek = false;
   var stopCalls = 0;
+  var playCalls = 0;
+  Completer<void>? sourceGate;
+  Completer<void> sourceStarted = Completer<void>();
+  Completer<void>? seekGate;
+  Completer<void> seekStarted = Completer<void>();
   var playingValue = false;
   var positionValue = Duration.zero;
   var currentIndexValue = 0;
@@ -236,6 +568,7 @@ class _FakeAudioPlayerController implements AudioPlayerController {
 
   @override
   Future<void> play() async {
+    playCalls += 1;
     playingValue = true;
     positionValue = const Duration(seconds: 1);
   }
@@ -258,11 +591,25 @@ class _FakeAudioPlayerController implements AudioPlayerController {
   }
 
   @override
-  Future<void> setAudioSource(AudioSource source) async {}
+  Future<void> setAudioSource(AudioSource source) async {
+    if (!sourceStarted.isCompleted) sourceStarted.complete();
+    final gate = sourceGate;
+    if (gate != null) {
+      await gate.future;
+      sourceGate = null;
+    }
+  }
 
   @override
   Future<void> seek(Duration position, {int? index}) async {
     if (failSeek) throw StateError('Native seek failed');
+    if (ignoreSeek) return;
+    final gate = seekGate;
+    if (gate != null) {
+      if (!seekStarted.isCompleted) seekStarted.complete();
+      await gate.future;
+      seekGate = null;
+    }
     seekCalls.add(_SeekCall(position, index));
     positionValue = position;
     if (index != null) {

@@ -24,17 +24,26 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
   var _isPlaying = true;
   var _isRestartingForPitch = false;
   var _hasObservedPlayback = false;
+  var _sessionReady = false;
   StreamSubscription<bool>? _playingSub;
   StreamSubscription<PlaybackState>? _playbackStateSub;
+  late final Future<void> _startup;
+  Future<void> _transportActions = Future<void>.value();
+  var _seekIntent = 0;
+  var _transportIntent = 0;
+  TtsAudioHandler? _audioHandler;
+  var _revealPosition = 0;
 
   @override
   void initState() {
     super.initState();
-    Future.microtask(() async {
+    _startup = Future.microtask(() async {
       try {
+        ref.read(playbackDesiredProvider.notifier).state = true;
         final audioHandler = await ref.read(audioHandlerProvider);
         _attachPlaybackState(audioHandler);
         await ref.read(ttsServiceProvider).speak(widget.text);
+        _sessionReady = true;
       } catch (err) {
         if (!mounted) return;
         setState(() => _isPlaying = false);
@@ -53,9 +62,13 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
   }
 
   void _attachPlaybackState(TtsAudioHandler audioHandler) {
+    _audioHandler = audioHandler;
     _playingSub ??= audioHandler.playingStream().listen((playing) {
       if (!mounted) return;
       if (playing) {
+        if (audioHandler.playbackDesired) {
+          ref.read(playbackDesiredProvider.notifier).state = true;
+        }
         _hasObservedPlayback = true;
       } else if (!_hasObservedPlayback) {
         return;
@@ -81,25 +94,70 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
     });
   }
 
+  Future<void> _queueTransport(Future<void> Function() action) {
+    final next = _transportActions.then((_) => action());
+    _transportActions = next.catchError((Object _) {});
+    return next;
+  }
+
   Future<void> _togglePause() async {
     final shouldResume = !_isPlaying;
+    final intent = ++_transportIntent;
     if (shouldResume) {
+      _audioHandler?.resetStopSequence();
       _hasObservedPlayback = true;
     }
     setState(() => _isPlaying = shouldResume);
+    _audioHandler?.setPlaybackDesired(shouldResume);
+    ref.read(playbackDesiredProvider.notifier).state = shouldResume;
+    if (!shouldResume) {
+      _seekIntent++;
+      ref.read(ttsCancelSeekSignalProvider.notifier).state++;
+    }
     ref.read(ttsStatusProvider.notifier).state =
         shouldResume ? 'Playing' : 'Paused';
-    final audioHandler = await ref.read(audioHandlerProvider);
-    if (shouldResume) {
-      await audioHandler.play();
-    } else {
-      await audioHandler.pause();
+    try {
+      await _queueTransport(() async {
+        await _startup;
+        if (!mounted) return;
+        final audioHandler = await ref.read(audioHandlerProvider);
+        if (shouldResume) audioHandler.resetStopSequence();
+        if (intent != _transportIntent) return;
+        if (shouldResume) {
+          ref.read(playbackDesiredProvider.notifier).state = true;
+          setState(() => _isPlaying = true);
+          unawaited(audioHandler.play().catchError((Object err) {
+            if (!mounted) return;
+            setState(() => _isPlaying = false);
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(content: Text('Playback failed: $err')),
+            );
+          }));
+        } else {
+          await audioHandler.pause();
+        }
+      });
+    } catch (err) {
+      if (!mounted) return;
+      setState(() => _isPlaying = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Playback failed: $err')),
+      );
     }
   }
 
   Future<void> _seekToWord(int wordIndex) async {
+    _audioHandler?.resetStopSequence();
+    final intent = ++_seekIntent;
+    ref.read(ttsCancelSeekSignalProvider.notifier).state++;
     try {
-      await ref.read(ttsServiceProvider).seekToWord(wordIndex);
+      await _queueTransport(() async {
+        await _startup;
+        if (!mounted) return;
+        _audioHandler?.resetStopSequence();
+        if (intent != _seekIntent) return;
+        await ref.read(ttsServiceProvider).seekToWord(wordIndex);
+      });
     } catch (err) {
       if (!mounted) return;
       ScaffoldMessenger.of(
@@ -109,17 +167,47 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
   }
 
   Future<void> _stopPlayback() async {
-    ref.read(ttsStopSignalProvider.notifier).state++;
+    final requestedChunk = _sessionReady ? _audioHandler?.currentIndex : null;
+    _seekIntent++;
+    _transportIntent++;
+    _audioHandler?.setPlaybackDesired(false);
+    ref.read(playbackDesiredProvider.notifier).state = false;
+    ref.read(ttsCancelSeekSignalProvider.notifier).state++;
     _hasObservedPlayback = false;
     setState(() => _isPlaying = false);
-    ref.read(currentWordIndexProvider.notifier).state = 0;
     ref.read(ttsStatusProvider.notifier).state = 'Stopped';
 
+    TtsAudioHandler? activeHandler;
     try {
-      final audioHandler = await ref.read(audioHandlerProvider);
-      await audioHandler.stop();
+      await _queueTransport(() async {
+        await _startup;
+        if (!mounted) return;
+        final audioHandler = await ref.read(audioHandlerProvider);
+        activeHandler = audioHandler;
+        final chunk =
+            await audioHandler.stopForUser(preferredChunk: requestedChunk);
+        if (!mounted) return;
+        final cues = ref.read(wordCuesProvider);
+        if (cues.isNotEmpty) {
+          ref.read(currentWordIndexProvider.notifier).state =
+              wordIndexForChunkPosition(
+            chunkIndex: chunk,
+            position: audioHandler.position,
+            cues: cues,
+          );
+        }
+        ref.read(ttsStatusProvider.notifier).state = 'Stopped';
+        setState(() {
+          _isPlaying = false;
+          _revealPosition++;
+        });
+      });
     } catch (err) {
       if (!mounted) return;
+      final playing = activeHandler?.isPlaying ?? false;
+      setState(() => _isPlaying = playing);
+      ref.read(ttsStatusProvider.notifier).state =
+          playing ? 'Playing' : 'Paused';
       ScaffoldMessenger.of(
         context,
       ).showSnackBar(SnackBar(content: Text('Playback stop failed: $err')));
@@ -130,14 +218,22 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
     if (_isRestartingForPitch || !_isPlaying) return;
     _isRestartingForPitch = true;
     try {
-      ref.read(ttsStopSignalProvider.notifier).state++;
-      final audioHandler = await ref.read(audioHandlerProvider);
-      await audioHandler.stop();
-      if (!mounted) return;
-      _hasObservedPlayback = true;
-      setState(() => _isPlaying = true);
-      ref.read(currentWordIndexProvider.notifier).state = 0;
-      await ref.read(ttsServiceProvider).speak(widget.text);
+      await _queueTransport(() async {
+        await _startup;
+        if (!mounted) return;
+        _sessionReady = false;
+        ref.read(ttsStopSignalProvider.notifier).state++;
+        final audioHandler = await ref.read(audioHandlerProvider);
+        await audioHandler.hardStop();
+        if (!mounted) return;
+        if (ref.read(playbackDesiredProvider)) {
+          _hasObservedPlayback = true;
+          setState(() => _isPlaying = true);
+        }
+        ref.read(currentWordIndexProvider.notifier).state = 0;
+        await ref.read(ttsServiceProvider).speak(widget.text);
+        _sessionReady = true;
+      });
     } catch (err) {
       if (!mounted) return;
       setState(() => _isPlaying = false);
@@ -271,6 +367,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                 key: const Key('player.highlight.text'),
                 text: widget.text,
                 activeIndex: activeWordIndex,
+                revealPosition: _revealPosition,
                 boundaries: effectiveBoundaries,
                 onWordTap: _seekToWord,
               ),
@@ -287,12 +384,14 @@ class _HighlightedText extends StatefulWidget {
     super.key,
     required this.text,
     required this.activeIndex,
+    required this.revealPosition,
     required this.boundaries,
     required this.onWordTap,
   });
 
   final String text;
   final int activeIndex;
+  final int revealPosition;
   final List<TextWordBoundary> boundaries;
   final ValueChanged<int> onWordTap;
 
@@ -301,7 +400,52 @@ class _HighlightedText extends StatefulWidget {
 }
 
 class _HighlightedTextState extends State<_HighlightedText> {
+  final _scrollController = ScrollController();
   static final _sentenceEnding = RegExp(r'''[.!?…]+["'’”\)\]\}]*(?=\s|$)''');
+
+  @override
+  void didUpdateWidget(covariant _HighlightedText oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.revealPosition != widget.revealPosition) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _revealActiveWord());
+    }
+  }
+
+  @override
+  void dispose() {
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  void _revealActiveWord() {
+    if (!mounted ||
+        !_scrollController.hasClients ||
+        widget.boundaries.isEmpty) {
+      return;
+    }
+    final paragraph = _findRenderParagraph(context.findRenderObject());
+    if (paragraph == null) return;
+    final viewport = RenderAbstractViewport.maybeOf(paragraph);
+    if (viewport == null) return;
+    final boundary = widget.boundaries[widget.activeIndex];
+    final boxes = paragraph.getBoxesForSelection(
+      TextSelection(baseOffset: boundary.start, extentOffset: boundary.end),
+    );
+    if (boxes.isEmpty) return;
+    final offset = viewport
+        .getOffsetToReveal(
+          paragraph,
+          0.0,
+          rect: boxes.first.toRect(),
+        )
+        .offset
+        .clamp(
+          _scrollController.position.minScrollExtent,
+          _scrollController.position.maxScrollExtent,
+        )
+        .toDouble();
+    _scrollController.jumpTo(offset);
+  }
 
   void _handleTapUp(TapUpDetails details) {
     final paragraph = _findRenderParagraph(context.findRenderObject());
@@ -408,6 +552,7 @@ class _HighlightedTextState extends State<_HighlightedText> {
     }
     addRange(cursor, widget.text.length);
     return SingleChildScrollView(
+      controller: _scrollController,
       child: MouseRegion(
         cursor: SystemMouseCursors.click,
         child: GestureDetector(

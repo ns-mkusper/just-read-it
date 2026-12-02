@@ -96,7 +96,7 @@ void main() {
       expect(container.read(currentWordIndexProvider), 1);
       expect((handler.position - cues[1].localStart).abs(),
           lessThan(const Duration(milliseconds: 250)));
-      await handler.stop();
+      await handler.hardStop();
       debugPrint('JRI_REAL_FLITE_WORD_SEEK_VALIDATED');
     });
   });
