@@ -189,31 +189,6 @@ fn dispatch_frames(frames: Vec<AudioFrame>, sink: StreamSink<AudioChunk>) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn audio_chunk_preserves_word_timing() {
-        let timing = WordTiming {
-            text_start: 1,
-            text_end: 4,
-            start_micros: 123,
-            end_micros: 456,
-        };
-        let chunk = frame_to_chunk(AudioFrame {
-            samples: vec![1, -1],
-            sample_rate: 8000,
-            associated_text_idx: 0,
-            word_timings: vec![timing.clone()],
-        });
-        assert_eq!(chunk.word_timings, vec![timing]);
-        let encoded = serde_json::to_string(&chunk).unwrap();
-        let decoded: AudioChunk = serde_json::from_str(&encoded).unwrap();
-        assert_eq!(decoded.word_timings, chunk.word_timings);
-    }
-}
-
 fn backend_model_path(backend: &EngineBackend) -> &str {
     match backend {
         EngineBackend::Auto { model_path } => model_path,
@@ -251,5 +226,30 @@ fn resolve_engine(
                 Err(RegistryError::PiperUnavailable)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_chunk_preserves_word_timing() {
+        let timing = WordTiming {
+            text_start: 1,
+            text_end: 4,
+            start_micros: 123,
+            end_micros: 456,
+        };
+        let chunk = frame_to_chunk(AudioFrame {
+            samples: vec![1, -1],
+            sample_rate: 8000,
+            associated_text_idx: 0,
+            word_timings: vec![timing.clone()],
+        });
+        assert_eq!(chunk.word_timings, vec![timing]);
+        let encoded = serde_json::to_string(&chunk).unwrap();
+        let decoded: AudioChunk = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.word_timings, chunk.word_timings);
     }
 }
