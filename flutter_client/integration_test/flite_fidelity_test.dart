@@ -259,6 +259,43 @@ void main() {
     expect(missing.errors, contains(contains('trace join')));
   });
 
+  test('tracking failures emit the captured trace without suppressing failure',
+      () {
+    final trace = _fixtureTrace(unavailableWhileHeld: true);
+    final valid = _TraceResult()
+      ..observed.addAll(const [
+        TextRange(start: 0, end: 1),
+        TextRange(start: 2, end: 3),
+        TextRange(start: 4, end: 5),
+        TextRange(start: 6, end: 7),
+      ])
+      ..samples.add(const _TraceSample(TextRange(start: 0, end: 1), 0, 5));
+    final lines = <String>[];
+    _expectTrackingResult(trace, valid, 1.0, log: lines.add);
+    expect(lines, isEmpty);
+
+    final invalid = _TraceResult()..errors.add('late highlight');
+    expect(() => _expectTrackingResult(trace, invalid, 1.0, log: lines.add),
+        throwsA(isA<TestFailure>()));
+    expect(lines.first, contains('JRI_FLITE_TRACKING_FAILURE speed=1.0'));
+    expect(lines, contains(contains('stage=source_unavailable')));
+    expect(lines, contains(contains('reason=timeout')));
+
+    lines.clear();
+    final tooFew = _TraceResult();
+    expect(() => _expectTrackingResult(trace, tooFew, 1.0, log: lines.add),
+        throwsA(isA<TestFailure>()));
+    expect(lines.first, contains('JRI_FLITE_TRACKING_FAILURE speed=1.0'));
+
+    lines.clear();
+    final lateMedian = _TraceResult()
+      ..observed.addAll(valid.observed)
+      ..samples.add(const _TraceSample(TextRange(start: 0, end: 1), 0, 25));
+    expect(() => _expectTrackingResult(trace, lateMedian, 1.0, log: lines.add),
+        throwsA(isA<TestFailure>()));
+    expect(lines.first, contains('JRI_FLITE_TRACKING_FAILURE speed=1.0'));
+  });
+
   testWidgets(
       'internal source-clock: real Flite playback follows source ranges and seeks',
       (tester) async {
@@ -340,12 +377,7 @@ void main() {
             'JRI_FLITE_TRACKING_SPEED_${speed}X_WORDS=${result.observed.length} '
             'reappearances=${result.reappearances} blackouts=${result.blackouts} '
             'source_unavailable=${result.sourceUnavailable} source_gaps=${result.sourceGaps} startup_unavailable=${result.startupUnavailable}');
-        expect(result.errors, isEmpty, reason: result.errors.join('\n'));
-        expect(result.observed.length, greaterThanOrEqualTo(4),
-            reason: 'Expected several source transitions at ${speed}x');
-        _expectInternalClockMedian(
-            result.samples.map((sample) => sample.offsetMs).toList(),
-            'highlight at ${speed}x');
+        _expectTrackingResult(trace, result, speed);
       }
       await handler.hardStop();
       debugPrint('JRI_FLITE_FIDELITY_VALIDATED');
@@ -569,6 +601,35 @@ class _TraceResult {
   var sourceUnavailable = 0;
   var sourceGaps = 0;
   var startupUnavailable = 0;
+}
+
+void _expectTrackingResult(
+    HighlightTraceSnapshot trace, _TraceResult result, double speed,
+    {void Function(String)? log}) {
+  try {
+    expect(result.errors, isEmpty, reason: result.errors.join('\n'));
+    expect(result.observed.length, greaterThanOrEqualTo(4),
+        reason: 'Expected several source transitions at ${speed}x');
+    _expectInternalClockMedian(
+        result.samples.map((sample) => sample.offsetMs).toList(),
+        'highlight at ${speed}x');
+  } catch (error, stack) {
+    final write = log ?? debugPrintSynchronously;
+    write('JRI_FLITE_TRACKING_FAILURE speed=$speed dropped=${trace.dropped}');
+    for (final entry in trace.entries) {
+      write('JRI_FLITE_TRACKING_TRACE '
+          'seq=${entry.sequence} tUs=${entry.time.inMicroseconds} '
+          'stage=${entry.stage} event=${entry.eventId} request=${entry.requestId} '
+          'generation=${entry.generation} revision=${entry.revision} '
+          'reason=${entry.reason} elapsedUs=${entry.elapsed?.inMicroseconds} '
+          'index=${entry.index} positionUs=${entry.position?.inMicroseconds} '
+          'nativePlaying=${entry.nativePlaying} '
+          'range=${entry.rangeStart}:${entry.rangeEnd} '
+          'previous=${entry.previousStart}:${entry.previousEnd} '
+          'changed=${entry.changed} incomplete=${entry.incomplete}');
+    }
+    Error.throwWithStackTrace(error, stack);
+  }
 }
 
 bool _hasChunkDelivery(HighlightTraceSnapshot trace, SourceTimingChunk chunk) {
