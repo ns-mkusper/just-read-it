@@ -45,6 +45,7 @@ void main() {
     final pasteTimer = Stopwatch()..start();
     expect(find.byKey(const Key('playback.speed')), findsNothing);
     expect(find.byKey(const Key('voice.pitch')), findsNothing);
+    expect(find.byKey(const Key('markdown.reading_mode')), findsOneWidget);
 
     await tester.enterText(find.byKey(const Key('editor.text')), geminiOutput);
     await tester.pump();

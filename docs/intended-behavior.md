@@ -61,6 +61,28 @@ claim that the behavior is already implemented. Linked issues track the work.
 
 ## Markdown read-aloud
 
-- When reading Markdown, offer an option to skip its syntax but still read the
-  meaningful text. Save the option so that it persists across app sessions.
+- Parse Markdown into a document structure and map every spoken span to the
+  displayed text. Preserve sentence and word highlights and tap-to-seek; the
+  same acoustic timing target applies to Markdown.
+- Persist a setting named “Markdown” with “Read as formatted” as the default
+  and “Read literally” for the existing behavior. In formatted mode, display
+  styled headings and emphasis without syntax markers.
+- Speak headings without `#`. Make each heading a block, with roughly 600 ms
+  of silence before it (longer for H1 and H2) and 300 ms after it. Insert
+  silence into the audio rather than estimating its timing or changing voice.
+- Read emphasized, bold and struck-through text without their markers. Read
+  links as their text without the URL; read bare URLs as “link to <domain>”.
+  Read images as “Image: <alt text>”, or skip them when alt text is empty.
+- Drop unordered-list markers but speak ordered-list numbers. Treat each list
+  item as a sentence with a short pause. Read blockquotes without `>` and
+  inline code without its markers.
+- Read a fenced code block as “Code block, skipped”, while displaying the
+  contents. A tap inside the block seeks to the next readable block.
+- Read tables row by row as “<header>: <cell>” pairs, pausing between rows.
+  A horizontal rule adds only a pause. Remove HTML tags and footnote references,
+  and unescape backslash escapes.
+- When pasted text has at least two distinct Markdown signals, show “Markdown
+  detected” with “Remove formatting” and Undo. Removal converts the text to
+  plain text without changing the saved reading setting. A single asterisk or
+  hyphen is not enough to trigger the banner.
 - Track this feature in [issue #17](https://github.com/ns-mkusper/just-read-it/issues/17).
