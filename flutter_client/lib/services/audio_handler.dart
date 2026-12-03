@@ -863,6 +863,37 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
   Stream<bool> get playbackIntentChanges => _playbackIntentChanges.stream;
   bool _playbackDesired = true;
   int _sourceGeneration = 0;
+  ({int generation, int firstChunk, String message})? _queueFailure;
+
+  /// Identity of the current source; callers must capture it when starting a queue.
+  int get queueGeneration => _sourceGeneration;
+
+  bool isCurrentQueueGeneration(int generation) =>
+      generation == _sourceGeneration &&
+      !_sourceInvalidated &&
+      _activePlaylist != null;
+
+  /// Wake seeks for the failed and later chunks, but never poison a replacement queue.
+  void failWordChunksFrom(int firstChunk,
+      {required int generation, required String message}) {
+    if (firstChunk < 0 || !isCurrentQueueGeneration(generation)) return;
+    final old = _queueFailure;
+    if (old == null ||
+        old.generation != generation ||
+        firstChunk < old.firstChunk) {
+      _queueFailure =
+          (generation: generation, firstChunk: firstChunk, message: message);
+    }
+    _queueChanges.add(null);
+  }
+
+  bool _wordChunkFailed(int index) {
+    final failure = _queueFailure;
+    return failure != null &&
+        failure.generation == _sourceGeneration &&
+        index >= failure.firstChunk;
+  }
+
   bool _sourceInvalidated = false;
   bool _highlightStopped = false;
   int _consecutiveStops = 0;
@@ -918,6 +949,8 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
     _invalidateNativeSnapshot(clearHighlight: true);
     _sourceGeneration++;
     _sourceInvalidated = true;
+    _queueFailure = null;
+    _queueChanges.add(null);
     _speedOverridePending = false;
     setPlaybackDesired(false, notify: false);
   }
@@ -1036,6 +1069,8 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
     _highlightStopped = true;
     _invalidateNativeSnapshot(clearHighlight: true);
     final generation = ++_sourceGeneration;
+    _queueFailure = null;
+    _queueChanges.add(null);
     if (!_speedOverridePending) {
       _desiredSpeed = speed.clamp(0.5, 3.0).toDouble();
     }
@@ -1245,6 +1280,8 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
     resetStopSequence();
     _sourceGeneration++;
     _sourceInvalidated = true;
+    _queueFailure = null;
+    _queueChanges.add(null);
     _speedOverridePending = false;
     _playbackDesired = false;
     await _queuePosition(() async {
@@ -1274,22 +1311,30 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
   bool isWordChunkAvailable(int? chunkIndex) {
     final playlist = _activePlaylist;
     if (playlist == null || chunkIndex == null) return true;
+    if (_wordChunkFailed(chunkIndex)) return false;
     return chunkIndex >= 0 && chunkIndex < playlist.children.length;
   }
 
   Future<bool> waitForWordChunk(int chunkIndex, Future<void> cancelled) async {
     final playlist = _activePlaylist;
-    if (playlist == null || isWordChunkAvailable(chunkIndex)) return true;
+    final generation = _sourceGeneration;
+    if (playlist == null) return true;
     final ready = Completer<bool>();
-    late final StreamSubscription<void> subscription;
-    subscription = _queueChanges.stream.listen((_) {
+    void check() {
       if (ready.isCompleted) return;
-      if (!identical(_activePlaylist, playlist)) {
+      if (generation != _sourceGeneration ||
+          _sourceInvalidated ||
+          !identical(_activePlaylist, playlist)) {
         ready.complete(false);
+      } else if (_wordChunkFailed(chunkIndex)) {
+        ready.completeError(StateError(_queueFailure!.message));
       } else if (isWordChunkAvailable(chunkIndex)) {
         ready.complete(true);
       }
-    });
+    }
+
+    final subscription = _queueChanges.stream.listen((_) => check());
+    check();
     try {
       return await Future.any<bool>([
         ready.future,
@@ -1329,6 +1374,9 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
         return false;
       }
       resetStopSequence();
+      if (chunkIndex != null && _wordChunkFailed(chunkIndex)) {
+        throw StateError(_queueFailure!.message);
+      }
       final playlist = _activePlaylist;
       if (playlist == null) {
         await _player.seek(position);

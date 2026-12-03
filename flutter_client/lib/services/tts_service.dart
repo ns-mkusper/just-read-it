@@ -18,7 +18,10 @@ import '../services/text_analysis.dart';
 import 'android_tts_timing.dart';
 import 'audio_handler.dart';
 import 'bridge_service.dart';
+import 'markdown_document.dart';
+import 'markdown_reading_preference.dart';
 import 'tts_preferences_repository.dart';
+import 'wav_silence.dart';
 
 final ttsConfigProvider = StateNotifierProvider<TtsConfigNotifier, TtsConfig>((
   ref,
@@ -30,6 +33,11 @@ final ttsConfigProvider = StateNotifierProvider<TtsConfigNotifier, TtsConfig>((
 });
 
 final currentWordIndexProvider = StateProvider<int>((ref) => 0);
+
+/// Formatted document snapshot for the active playback session, if any.
+final markdownSessionProvider = StateProvider<MarkdownDocument?>((ref) => null);
+final currentMarkdownHighlightsProvider =
+    StateProvider<List<TextRange>>((ref) => const []);
 
 /// Document-global, half-open UTF-16 range reported by the synthesis source.
 final currentSourceHighlightProvider = StateProvider<TextRange?>((ref) => null);
@@ -166,7 +174,13 @@ class _HighlightTraceCause {
 }
 
 class TtsService with WidgetsBindingObserver implements SpeechService {
-  TtsService(this._ref) {
+  TtsService(
+    this._ref, {
+    @visibleForTesting this.markdownSynthesisForTesting,
+    @visibleForTesting this.markdownCacheForTesting,
+    @visibleForTesting this.platformSystemSupportedForTesting = false,
+    @visibleForTesting this.rustStreamForTesting,
+  }) {
     final lifecycle = WidgetsBinding.instance.lifecycleState;
     _sourceFramesForeground =
         lifecycle == null || lifecycle == AppLifecycleState.resumed;
@@ -197,6 +211,16 @@ class TtsService with WidgetsBindingObserver implements SpeechService {
     });
     _ref.listen<int>(ttsCancelSeekSignalProvider, (previous, next) {
       if (previous != next) _cancelPendingSeek();
+    });
+    _ref.listen<String>(ttsStatusProvider, (previous, next) {
+      if (_disposed || (next != 'Playing' && next != 'Paused')) return;
+      if (_markdownQueueFailureMessage != null) {
+        _ref.read(ttsStatusProvider.notifier).state =
+            _markdownQueueFailureMessage!;
+      } else if (_markdownPiperUntimed) {
+        _ref.read(ttsStatusProvider.notifier).state =
+            'No word seek/highlight ($next)';
+      }
     });
     unawaited(_ref.read(audioHandlerProvider).then((handler) {
       if (!_disposed) {
@@ -252,7 +276,23 @@ class TtsService with WidgetsBindingObserver implements SpeechService {
   StreamSubscription<void>? _userStopSub;
   StreamSubscription<bool>? _playbackIntentSub;
   Completer<void>? _pendingSeekCancellation;
+  @visibleForTesting
+  final Future<Uint8List> Function(
+          String text, VoiceSelection voice, bridge.EngineBackend? backend)?
+      markdownSynthesisForTesting;
+  @visibleForTesting
+  final Future<Directory> Function()? markdownCacheForTesting;
+  @visibleForTesting
+  final bool platformSystemSupportedForTesting;
+  @visibleForTesting
+  final Stream<bridge.AudioChunk> Function(String, bridge.EngineRequest)?
+      rustStreamForTesting;
+
   Future<void> _androidSynthesisTail = Future<void>.value();
+  Future<void> _platformSynthesisTail = Future<void>.value();
+  bool _markdownPiperUntimed = false;
+  String? _markdownQueueFailureMessage;
+  List<({Duration start, Duration end})?> _markdownSpeechWindows = const [];
   static const _androidTimingChannel =
       MethodChannel('just_read_it/android_tts_timing');
 
@@ -352,6 +392,15 @@ class TtsService with WidgetsBindingObserver implements SpeechService {
     final highlight = _ref.read(currentSourceHighlightProvider.notifier);
     final previous = highlight.state;
     final changed = previous != range;
+    if (changed) {
+      final document = _ref.read(markdownSessionProvider);
+      _ref.read(currentMarkdownHighlightsProvider.notifier).state =
+          document == null || range == null
+              ? const []
+              : List.unmodifiable(document
+                  .displayRangesForSpeech(MarkdownRange(range.start, range.end))
+                  .map((part) => TextRange(start: part.start, end: part.end)));
+    }
     if (handler != null && handler.highlightTraceEnabled) {
       handler.recordHighlightTrace(
         stage: 'highlight_update',
@@ -454,7 +503,8 @@ class TtsService with WidgetsBindingObserver implements SpeechService {
         if (_ref.read(ttsStatusProvider) == 'Buffering selected word...') {
           final handler = await _ref.read(audioHandlerProvider);
           _ref.read(ttsStatusProvider.notifier).state =
-              handler.isPlaying ? 'Playing' : 'Paused';
+              _markdownQueueFailureMessage ??
+                  (handler.isPlaying ? 'Playing' : 'Paused');
         }
       }
     }
@@ -520,6 +570,11 @@ class TtsService with WidgetsBindingObserver implements SpeechService {
     _sourcePositionSub?.cancel();
     _disposeSourceFrameSampling();
     _setCurrentSourceHighlight(null);
+    _ref.read(markdownSessionProvider.notifier).state = null;
+    _ref.read(currentMarkdownHighlightsProvider.notifier).state = const [];
+    _markdownSpeechWindows = const [];
+    _markdownPiperUntimed = false;
+    _markdownQueueFailureMessage = null;
     final requestedBackend = _ref.read(ttsConfigProvider).voice.backend;
     _ref.read(sourceHighlightManagedProvider.notifier).state =
         requestedBackend == TtsEngineBackend.fliteClassic ||
@@ -547,6 +602,27 @@ class TtsService with WidgetsBindingObserver implements SpeechService {
             TtsEngineBackend.fliteClassic ||
         (voice.backend == TtsEngineBackend.androidSystem && Platform.isAndroid);
 
+    await _ref.read(markdownReadingModeProvider.notifier).ready;
+    if (_ref.read(ttsStopSignalProvider) != stopSignal) return;
+    if (_ref.read(markdownReadingModeProvider) ==
+        MarkdownReadingMode.formatted) {
+      final document = MarkdownDocument.parse(text);
+      if (!markdownIsLiteralEquivalent(document)) {
+        if (voice.backend == TtsEngineBackend.piper &&
+            markdownIsPlainProse(document)) {
+          await _speakWithRustEngine(text, voice, playbackConfig, stopSignal,
+              terminalPause: markdownIsPlainSingleParagraph(document)
+                  ? document.blocks.single.pauseAfter
+                  : Duration.zero);
+          return;
+        }
+        _ref.read(sourceHighlightManagedProvider.notifier).state = true;
+        _ref.read(markdownSessionProvider.notifier).state = document;
+        await _speakMarkdown(document, voice, playbackConfig, stopSignal);
+        return;
+      }
+    }
+
     switch (voice.backend) {
       case TtsEngineBackend.androidSystem:
         if (Platform.isAndroid) {
@@ -564,6 +640,221 @@ class TtsService with WidgetsBindingObserver implements SpeechService {
         );
       case TtsEngineBackend.piper:
         await _speakWithRustEngine(text, voice, playbackConfig, stopSignal);
+    }
+  }
+
+  Future<void> _speakMarkdown(
+    MarkdownDocument document,
+    VoiceSelection voice,
+    TtsConfig config,
+    int stopSignal,
+  ) async {
+    int? queueGeneration;
+    TtsAudioHandler? queueHandler;
+    bool isCurrent() =>
+        !_disposed &&
+        _ref.read(ttsStopSignalProvider) == stopSignal &&
+        (queueGeneration == null ||
+            (queueHandler?.isCurrentQueueGeneration(queueGeneration) ?? false));
+    final segments = buildMarkdownAudioSegments(document);
+    if (segments.isEmpty) {
+      _ref.read(ttsStatusProvider.notifier).state = 'No readable text.';
+      return;
+    }
+    final isPlatformSystem =
+        voice.backend == TtsEngineBackend.androidSystem && !Platform.isAndroid;
+    if (isPlatformSystem &&
+        !Platform.isIOS &&
+        !Platform.isMacOS &&
+        !platformSystemSupportedForTesting) {
+      throw UnsupportedError(
+          'System TTS file synthesis is not available here.');
+    }
+    if (voice.backend != TtsEngineBackend.androidSystem &&
+        markdownSynthesisForTesting == null) {
+      await initializeTtsBridge();
+      if (!isCurrent()) return;
+    }
+    final cache = markdownCacheForTesting != null
+        ? await markdownCacheForTesting!()
+        : Platform.isMacOS && isPlatformSystem
+            ? await getApplicationDocumentsDirectory()
+            : await getTemporaryDirectory();
+    if (!isCurrent()) return;
+    final handler = await _ref.read(audioHandlerProvider);
+    if (!isCurrent()) return;
+    _attachSourceTextTimeline(
+        document.speech, segments.map((s) => s.text).toList());
+    _markdownSpeechWindows = List.filled(segments.length, null);
+    _ref.read(ttsStatusProvider.notifier).state =
+        'Preparing instant playback...';
+
+    var durationsAvailable = true;
+    Future<({File file, Duration? duration})?> prepare(int index) async {
+      final segment = segments[index];
+      final file = File(
+          '${cache.path}/just_read_it_markdown_${DateTime.now().microsecondsSinceEpoch}_$index.wav');
+      List<SpokenWordTiming> timings;
+      if (segment.text.trim().isEmpty) {
+        final header = _wavHeader(
+            dataLength: 0,
+            sampleRate: _fallbackSampleRate,
+            channels: 1,
+            bitsPerSample: 16);
+        await file.writeAsBytes(header);
+        timings = const [];
+      } else if (markdownSynthesisForTesting != null) {
+        final backend = voice.backend == TtsEngineBackend.androidSystem
+            ? null
+            : rustBackendForVoice(voice);
+        final bytes =
+            await markdownSynthesisForTesting!(segment.text, voice, backend);
+        await file.writeAsBytes(bytes);
+        timings = const [];
+      } else if (voice.backend != TtsEngineBackend.androidSystem) {
+        final audio = await _synthesizeRustPcm(
+            segment.text, rustBackendForVoice(voice), voice);
+        await writePcmWav(audio.pcmBytes, audio.sampleRate, file);
+        timings = audio.wordTimings;
+      } else if (!isPlatformSystem) {
+        final audio =
+            await _synthesizeAndroidChunk(segment.text, file, voice, config);
+        timings = audio.timings;
+      } else {
+        if (!await _synthesizePlatformMarkdownChunk(
+            segment.text, file, voice, config, isCurrent)) {
+          return null;
+        }
+        timings = const [];
+      }
+      if (!isCurrent()) {
+        if (await file.exists()) await file.delete();
+        return null;
+      }
+      final bytes = await file.readAsBytes();
+      late final MarkdownPreparedWav prepared;
+      try {
+        prepared = isPlatformSystem
+            ? preparePlatformMarkdownWav(bytes,
+                before: segment.pauseBefore, after: segment.pauseAfter)
+            : prepareMarkdownWav(bytes, timings,
+                before: segment.pauseBefore, after: segment.pauseAfter);
+      } catch (_) {
+        if (await file.exists()) await file.delete();
+        rethrow;
+      }
+      await file.writeAsBytes(prepared.bytes, flush: true);
+      if (!isCurrent()) {
+        if (await file.exists()) await file.delete();
+        return null;
+      }
+      final duration = prepared.duration;
+      _markdownSpeechWindows[index] = duration == null
+          ? null
+          : (start: prepared.speechStart, end: prepared.speechEnd!);
+      _updateSourceChunk(
+          index, segment.text, duration ?? Duration.zero, prepared.timings);
+      if (voice.backend == TtsEngineBackend.piper && index == 0) {
+        _markdownPiperUntimed = prepared.timings.isEmpty;
+      }
+      if (duration == null) {
+        durationsAvailable = false;
+        _ref.read(wordChunkDurationsProvider.notifier).state = const [];
+      } else if (durationsAvailable) {
+        _ref.read(wordChunkDurationsProvider.notifier).state = [
+          ..._ref.read(wordChunkDurationsProvider),
+          duration,
+        ];
+      }
+      return (file: file, duration: duration);
+    }
+
+    ({File file, Duration? duration})? first;
+    try {
+      first = await prepare(0);
+    } on MarkdownPauseInsertionException {
+      if (isCurrent()) {
+        _markdownQueueFailureMessage = 'Markdown pause failed (chunk 1).';
+        _ref.read(ttsStatusProvider.notifier).state =
+            _markdownQueueFailureMessage!;
+      }
+      rethrow;
+    }
+    if (first == null || !isCurrent()) return;
+    final firstDuration = first.duration;
+    handler.setPlaybackDesired(_ref.read(playbackDesiredProvider));
+    _listenSourceTimeline(handler, stopSignal);
+    queueHandler = handler;
+    final playback = handler.playFileQueue(first.file,
+        duration: firstDuration ?? Duration.zero,
+        totalDuration: segments.length == 1 ? firstDuration : null,
+        speed: config.rate);
+    queueGeneration = handler.queueGeneration;
+    await playback;
+    if (!isCurrent()) return;
+    _ref.read(ttsStatusProvider.notifier).state = _markdownPiperUntimed
+        ? 'No word seek/highlight (${handler.playbackDesired ? 'Playing' : 'Paused'})'
+        : 'Playing chunk 1 of ${segments.length}';
+    Future<void> append() async {
+      for (var i = 1; i < segments.length; i++) {
+        if (!isCurrent()) return;
+        try {
+          final file = await prepare(i);
+          if (file == null || !isCurrent()) {
+            return;
+          }
+          await handler.appendFileToQueue(file.file);
+        } catch (error) {
+          debugPrint('Markdown speech chunk ${i + 1} failed: $error');
+          if (isCurrent()) {
+            final message = error is MarkdownPauseInsertionException
+                ? 'Markdown pause failed (chunk ${i + 1}).'
+                : 'Could not prepare audio chunk ${i + 1}.';
+            _markdownQueueFailureMessage = message;
+            _ref.read(ttsStatusProvider.notifier).state = message;
+            handler.failWordChunksFrom(i,
+                generation: queueGeneration!, message: message);
+          }
+          return;
+        }
+      }
+    }
+
+    const disableBackgroundQueue = bool.fromEnvironment(
+      'JRI_DISABLE_BACKGROUND_TTS_QUEUE',
+    );
+    if (!(voice.backend == TtsEngineBackend.androidSystem &&
+        disableBackgroundQueue)) {
+      unawaited(append());
+    }
+  }
+
+  Future<bool> _synthesizePlatformMarkdownChunk(String text, File file,
+      VoiceSelection voice, TtsConfig config, bool Function() isCurrent) async {
+    final previous = _platformSynthesisTail;
+    final done = Completer<void>();
+    _platformSynthesisTail = done.future;
+    try {
+      await previous;
+      if (!isCurrent()) return false;
+      final flutterTts = FlutterTts();
+      await flutterTts.awaitSynthCompletion(true);
+      await flutterTts.setLanguage(voice.androidVoiceLocale);
+      await flutterTts.setVolume(1.0);
+      await flutterTts.setSpeechRate(0.5);
+      await flutterTts.setPitch(config.pitch.clamp(0.5, 2.0));
+      await _configureAndroidVoice(flutterTts, voice);
+      if (!isCurrent()) return false;
+      // The macOS plugin always resolves names under the documents directory.
+      final path = Platform.isMacOS ? file.uri.pathSegments.last : file.path;
+      final result = await flutterTts.synthesizeToFile(text, path, true);
+      if (!await file.exists() || await file.length() <= 44) {
+        throw StateError(
+            'System TTS did not create playable audio (result=$result).');
+      }
+      return true;
+    } finally {
+      done.complete();
     }
   }
 
@@ -1035,28 +1326,18 @@ class TtsService with WidgetsBindingObserver implements SpeechService {
     String text,
     VoiceSelection voice,
     TtsConfig config,
-    int stopSignal,
-  ) async {
-    await initializeTtsBridge();
+    int stopSignal, {
+    Duration terminalPause = Duration.zero,
+  }) async {
+    if (rustStreamForTesting == null) {
+      await initializeTtsBridge();
+    }
     if (_ref.read(ttsStopSignalProvider) != stopSignal) return;
-    final backend = switch (voice.backend) {
-      TtsEngineBackend.fliteClassic => const bridge.EngineBackend.flite(),
-      TtsEngineBackend.piper => bridge.EngineBackend.piper(
-          bridge.PiperBackendConfig(
-            modelPath: voice.modelPath!,
-            configPath: voice.configPath,
-            speaker: null,
-            sampleRate: null,
-          ),
-        ),
-      TtsEngineBackend.androidSystem => throw StateError(
-          'Android system TTS should not use Rust engine',
-        ),
-    };
+    final backend = rustBackendForVoice(voice);
 
     final request = bridge.EngineRequest(backend: backend, gainDb: null);
-    final stream = bridge
-        .streamAudio(text: text, request: request)
+    final stream = (rustStreamForTesting?.call(text, request) ??
+            bridge.streamAudio(text: text, request: request))
         .timeout(const Duration(seconds: 2), onTimeout: (sink) => sink.close());
 
     final buffer = BytesBuilder();
@@ -1101,14 +1382,42 @@ class TtsService with WidgetsBindingObserver implements SpeechService {
     final audioHandler = await _ref.read(audioHandlerProvider);
     if (_ref.read(ttsStopSignalProvider) != stopSignal) return;
     audioHandler.setPlaybackDesired(_ref.read(playbackDesiredProvider));
+    final originalDuration = Duration(
+        milliseconds: (pcmBytes.length / 2 / resolvedRate * 1000).round());
+    var playbackPcm = pcmBytes;
+    if (terminalPause > Duration.zero) {
+      final wav = BytesBuilder(copy: false)
+        ..add(_wavHeader(
+            dataLength: pcmBytes.length,
+            sampleRate: resolvedRate,
+            channels: 1,
+            bitsPerSample: 16))
+        ..add(pcmBytes);
+      try {
+        final prepared = prepareMarkdownWav(wav.takeBytes(), const [],
+            before: Duration.zero, after: terminalPause);
+        playbackPcm =
+            _parsePcmWav(prepared.bytes, 'Plain speech audio').pcmBytes;
+      } on MarkdownPauseInsertionException {
+        if (!_disposed && _ref.read(ttsStopSignalProvider) == stopSignal) {
+          _markdownQueueFailureMessage = 'Markdown pause failed (chunk 1).';
+          _ref.read(ttsStatusProvider.notifier).state =
+              _markdownQueueFailureMessage!;
+        }
+        rethrow;
+      }
+    }
     final duration = await audioHandler.playPcm(
-      pcmBytes,
+      playbackPcm,
       resolvedRate,
       speed: config.rate,
     );
     if (_ref.read(ttsStopSignalProvider) != stopSignal) return;
     _ref.read(ttsStatusProvider.notifier).state = 'Playing';
-    _attachTextTimeline(text, duration, audioHandler);
+    _attachTextTimeline(
+        text,
+        terminalPause > Duration.zero ? originalDuration : duration,
+        audioHandler);
   }
 
   Future<_RustPcmAudio> _synthesizeRustPcm(
@@ -1311,6 +1620,15 @@ class TtsService with WidgetsBindingObserver implements SpeechService {
       final chunks = _ref.read(sourceTimingChunksProvider);
       final chunk = index >= 0 && index < chunks.length ? chunks[index] : null;
       final previousRange = _ref.read(currentSourceHighlightProvider);
+      final window = index >= 0 && index < _markdownSpeechWindows.length
+          ? _markdownSpeechWindows[index]
+          : null;
+      if (window != null &&
+          (position < window.start || position >= window.end)) {
+        lastOnset = null;
+        _setCurrentSourceHighlight(null, sourceEvent: sourceEvent);
+        return;
+      }
       final range = chunk == null
           ? null
           : (handler.usesNativeHighlightSnapshots
@@ -1399,7 +1717,11 @@ class TtsService with WidgetsBindingObserver implements SpeechService {
     required List<Duration> durations,
     required List<List<SpokenWordTiming>> timings,
     required TtsAudioHandler handler,
+    MarkdownDocument? markdown,
+    List<({Duration start, Duration end})?>? speechWindows,
   }) {
+    _ref.read(markdownSessionProvider.notifier).state = markdown;
+    _markdownSpeechWindows = speechWindows ?? const [];
     _ref.read(sourceHighlightManagedProvider.notifier).state = true;
     _attachSourceTextTimeline(text, chunks);
     for (var i = 0; i < timings.length; i++) {
@@ -1586,6 +1908,317 @@ Future<int> _platformMaxInputLength(FlutterTts flutterTts) async {
 }
 
 @visibleForTesting
+bridge.EngineBackend rustBackendForVoice(VoiceSelection voice) =>
+    switch (voice.backend) {
+      TtsEngineBackend.fliteClassic => const bridge.EngineBackend.flite(),
+      TtsEngineBackend.piper => bridge.EngineBackend.piper(
+          bridge.PiperBackendConfig(
+            modelPath: voice.modelPath!,
+            configPath: voice.configPath,
+            speaker: null,
+            sampleRate: null,
+          ),
+        ),
+      TtsEngineBackend.androidSystem => throw StateError(
+          'Android system TTS should not use Rust engine',
+        ),
+    };
+
+/// Literal playback is safe only if parsing preserved every text and source
+/// range and introduced neither formatting nor structural pauses.
+@visibleForTesting
+bool markdownIsLiteralEquivalent(MarkdownDocument document) {
+  return _markdownHasLiteralText(document) &&
+      document.blocks.every((block) =>
+          block.pauseBefore == Duration.zero &&
+          block.pauseAfter == Duration.zero);
+}
+
+/// Plain prose may contain parser-normalized paragraph or soft-line separators.
+/// Only whitespace differences are accepted; every paragraph's non-whitespace
+/// content must survive unchanged in both projections.
+@visibleForTesting
+bool markdownIsPlainProse(MarkdownDocument document) {
+  if (document.blocks.isEmpty ||
+      document.styles.isNotEmpty ||
+      RegExp(r'(?: {2,}|\\)(?:\r\n|\r|\n)').hasMatch(document.source)) {
+    return false;
+  }
+  String normalized(String text) =>
+      text.replaceAll(RegExp(r'\s+', unicode: true), ' ').trim();
+  var cursor = 0;
+  for (final block in document.blocks) {
+    final source = block.sourceRange;
+    final displayed = block.displayRange;
+    final spoken = block.speechRange;
+    if (block.kind != MarkdownBlockKind.paragraph ||
+        block.pauseBefore != Duration.zero ||
+        source.start < cursor ||
+        source.end > document.source.length ||
+        displayed.end > document.displayText.length ||
+        spoken.end > document.speech.length ||
+        document.source.substring(cursor, source.start).trim().isNotEmpty) {
+      return false;
+    }
+    final value =
+        normalized(document.source.substring(source.start, source.end));
+    if (value !=
+            normalized(document.displayText
+                .substring(displayed.start, displayed.end)) ||
+        value !=
+            normalized(document.speech.substring(spoken.start, spoken.end))) {
+      return false;
+    }
+    cursor = source.end;
+  }
+  return document.source.substring(cursor).trim().isEmpty &&
+      normalized(document.source) == normalized(document.displayText) &&
+      normalized(document.source) == normalized(document.speech);
+}
+
+/// A bare paragraph may still carry the parser's terminal pause; callers must
+/// insert it in PCM rather than treating it as a literal-equivalent document.
+@visibleForTesting
+bool markdownIsPlainSingleParagraph(MarkdownDocument document) =>
+    _markdownHasLiteralText(document) &&
+    document.blocks.length == 1 &&
+    document.blocks.single.pauseBefore == Duration.zero &&
+    !document.blocks.single.pauseAfter.isNegative;
+
+bool _markdownHasLiteralText(MarkdownDocument document) {
+  if (document.speech != document.source ||
+      document.displayText != document.source ||
+      document.styles.isNotEmpty ||
+      document.blocks
+          .any((block) => block.kind != MarkdownBlockKind.paragraph)) {
+    return false;
+  }
+  return document.runs.every((run) =>
+      run.kind == MarkdownRunKind.copied &&
+      run.sourceRange != null &&
+      run.sourceRange == run.speechRange &&
+      run.sourceRange == run.displayRange);
+}
+
+/// One queue item whose text is an exact contiguous slice of the speech projection.
+@visibleForTesting
+class MarkdownAudioSegment {
+  const MarkdownAudioSegment(this.text, this.pauseBefore, this.pauseAfter);
+  final String text;
+  final Duration pauseBefore;
+  final Duration pauseAfter;
+}
+
+/// Preserves the speech projection, including separators, while placing block
+/// pauses at boundaries. Empty blocks contribute pauses but no synthesis call.
+@visibleForTesting
+List<MarkdownAudioSegment> buildMarkdownAudioSegments(MarkdownDocument document,
+    {int maxChars = _platformStartupChunkMaxChars}) {
+  if (maxChars <= 0) throw ArgumentError.value(maxChars, 'maxChars');
+  final segments = <MarkdownAudioSegment>[];
+  var cursor = 0;
+  var pending = Duration.zero;
+  for (final block in document.blocks) {
+    final range = block.speechRange;
+    if (range.start < cursor ||
+        range.end > document.speech.length ||
+        block.pauseBefore.isNegative ||
+        block.pauseAfter.isNegative ||
+        document.speech.substring(cursor, range.start).trim().isNotEmpty) {
+      throw StateError('Markdown blocks do not cover speech in order.');
+    }
+    if (range.isEmpty) {
+      // Display-only table headers and empty blocks have no spoken row; only
+      // thematic-break blocks contribute a pause without speech.
+      if (block.kind != MarkdownBlockKind.other) continue;
+      final pause = block.pauseBefore + block.pauseAfter;
+      if (segments.isEmpty) {
+        pending += pause;
+      } else {
+        final last = segments.removeLast();
+        segments.add(MarkdownAudioSegment(
+            last.text, last.pauseBefore, last.pauseAfter + pause));
+      }
+      continue;
+    }
+    final text = document.speech.substring(cursor, range.end);
+    final parts = splitFliteText(text, maxChars: maxChars);
+    if (parts.isEmpty || parts.join() != text) {
+      throw StateError('Markdown block has no synthesizable speech.');
+    }
+    for (var i = 0; i < parts.length; i++) {
+      segments.add(MarkdownAudioSegment(
+          parts[i],
+          i == 0 ? pending + block.pauseBefore : Duration.zero,
+          i == parts.length - 1 ? block.pauseAfter : Duration.zero));
+    }
+    pending = Duration.zero;
+    cursor = range.end;
+  }
+  final rest = document.speech.substring(cursor);
+  if (rest.trim().isNotEmpty) {
+    throw StateError('Markdown speech is outside a block.');
+  }
+  if (segments.isEmpty) {
+    if (pending == Duration.zero) return const [];
+    return [MarkdownAudioSegment(rest, pending, Duration.zero)];
+  }
+  if (rest.isNotEmpty) {
+    final last = segments.removeLast();
+    segments.add(MarkdownAudioSegment(
+        last.text + rest, last.pauseBefore, last.pauseAfter));
+  }
+  return List.unmodifiable(segments);
+}
+
+@visibleForTesting
+class MarkdownPreparedWav {
+  const MarkdownPreparedWav(this.bytes, this.timings, this.duration,
+      this.speechStart, this.speechEnd);
+  final Uint8List bytes;
+  final List<SpokenWordTiming> timings;
+  final Duration? duration;
+  final Duration speechStart;
+  final Duration? speechEnd;
+}
+
+/// An engine's WAV cannot safely contain a required structural pause.
+class MarkdownPauseInsertionException implements Exception {
+  const MarkdownPauseInsertionException(this.reason);
+  final String reason;
+  @override
+  String toString() => 'Cannot insert required Markdown pause: $reason';
+}
+
+/// Shifts only actual synthesis markers by the inserted PCM prefix.
+@visibleForTesting
+MarkdownPreparedWav prepareMarkdownWav(
+    Uint8List bytes, List<SpokenWordTiming> timings,
+    {required Duration before, required Duration after}) {
+  late final WavSilenceResult result;
+  try {
+    result = insertWavSilence(bytes, before: before, after: after);
+  } on FormatException {
+    if (before > Duration.zero || after > Duration.zero) {
+      throw const MarkdownPauseInsertionException(
+          'unsupported or invalid synthesized WAV');
+    }
+    rethrow;
+  }
+  if ((before > Duration.zero && result.prefixFrames == 0) ||
+      (after > Duration.zero && result.suffixFrames == 0)) {
+    throw const MarkdownPauseInsertionException(
+        'pause is shorter than a sample frame');
+  }
+  final wav = _parsePcmWav(result.bytes, 'Markdown audio');
+  final frames =
+      wav.pcmBytes.length ~/ (wav.channels * ((wav.bitsPerSample + 7) ~/ 8));
+  Duration atFrame(int frame) => Duration(
+      microseconds:
+          (frame * 1000000 + result.sampleRate ~/ 2) ~/ result.sampleRate);
+  final shift = result.prefixDuration;
+  final speechEnd = atFrame(frames - result.suffixFrames);
+  final originalDuration =
+      atFrame(frames - result.prefixFrames - result.suffixFrames);
+  return MarkdownPreparedWav(
+      result.bytes,
+      List.unmodifiable(timings.map((timing) => SpokenWordTiming(
+          textStart: timing.textStart,
+          textEnd: timing.textEnd,
+          start: timing.start + shift,
+          // A WAV-end bound is a frame boundary, not an independently
+          // rounded timestamp. Recompute it from the combined frame count.
+          end: timing.end == originalDuration ? speechEnd : timing.end + shift,
+          hasReliableEnd: timing.hasReliableEnd))),
+      wav.duration,
+      shift,
+      speechEnd);
+}
+
+/// Passes unsupported audio through only when no structural pause is required.
+@visibleForTesting
+MarkdownPreparedWav preparePlatformMarkdownWav(Uint8List bytes,
+    {required Duration before, required Duration after}) {
+  try {
+    return prepareMarkdownWav(bytes, const [], before: before, after: after);
+  } on FormatException {
+    if (before > Duration.zero || after > Duration.zero) {
+      throw const MarkdownPauseInsertionException(
+          'unsupported or invalid system WAV');
+    }
+    Duration? duration;
+    try {
+      duration = _parsePcmWav(bytes, 'System speech audio').duration;
+    } on StateError {
+      _validateSystemWaveContainer(bytes);
+    }
+    return MarkdownPreparedWav(
+        bytes, const [], duration, Duration.zero, duration);
+  }
+}
+
+// Unknown encodings are left untouched for the native player to decode. Check
+// RIFF structure first; duration and word timings remain explicitly unknown.
+void _validateSystemWaveContainer(Uint8List bytes) {
+  Never invalid() => throw const FormatException('Invalid system TTS WAV.');
+  if (bytes.length < 12) invalid();
+  final data = ByteData.sublistView(bytes);
+  if (data.getUint32(0, Endian.big) != 0x52494646 ||
+      data.getUint32(8, Endian.big) != 0x57415645 ||
+      data.getUint32(4, Endian.little) + 8 != bytes.length) {
+    invalid();
+  }
+  var offset = 12;
+  int? format;
+  int? channels;
+  int? sampleRate;
+  int? align;
+  int? bits;
+  int? audioSize;
+  while (offset < bytes.length) {
+    if (bytes.length - offset < 8) invalid();
+    final id = data.getUint32(offset, Endian.big);
+    final size = data.getUint32(offset + 4, Endian.little);
+    final start = offset + 8;
+    final next = start + size + (size & 1);
+    if (next > bytes.length) invalid();
+    if (id == 0x666d7420) {
+      if (format != null || size < 16 || size == 17) invalid();
+      if (size >= 18 && data.getUint16(start + 16, Endian.little) > size - 18) {
+        invalid();
+      }
+      format = data.getUint16(start, Endian.little);
+      if (format == 0xfffe &&
+          (size < 40 || data.getUint16(start + 16, Endian.little) < 22)) {
+        invalid();
+      }
+      channels = data.getUint16(start + 2, Endian.little);
+      sampleRate = data.getUint32(start + 4, Endian.little);
+      align = data.getUint16(start + 12, Endian.little);
+      bits = data.getUint16(start + 14, Endian.little);
+      if (channels == 0 || sampleRate == 0 || align == 0) invalid();
+      if ((format == 1 || format == 3 || format == 0xfffe) &&
+          (bits == 0 ||
+              bits % 8 != 0 ||
+              align != channels * (bits ~/ 8) ||
+              data.getUint32(start + 8, Endian.little) != sampleRate * align)) {
+        invalid();
+      }
+    } else if (id == 0x64617461) {
+      if (audioSize != null || size == 0) invalid();
+      audioSize = size;
+    }
+    offset = next;
+  }
+  if (format == null ||
+      audioSize == null ||
+      align == null ||
+      audioSize % align != 0) {
+    invalid();
+  }
+}
+
+@visibleForTesting
 List<String> splitFliteText(String text, {required int maxChars}) {
   final tokens = RegExp(r'\S+').allMatches(text).toList();
   if (tokens.isEmpty) return const [];
@@ -1696,6 +2329,10 @@ Future<File> stitchWavFiles(List<File> inputs, File output) async {
   for (final input in inputs) {
     final bytes = await input.readAsBytes();
     final info = _parsePcmWav(bytes, input.path);
+    if (info.isExtensible) {
+      throw StateError(
+          'Cannot stitch extensible WAV without preserving its format metadata.');
+    }
     sampleRate ??= info.sampleRate;
     channels ??= info.channels;
     bitsPerSample ??= info.bitsPerSample;
@@ -1750,6 +2387,7 @@ _PcmWav _parsePcmWav(Uint8List bytes, String label) {
   int? bitsPerSample;
   int? blockAlign;
   int? format;
+  var isExtensible = false;
   Uint8List? pcmBytes;
 
   var offset = 12;
@@ -1780,6 +2418,37 @@ _PcmWav _parsePcmWav(Uint8List bytes, String label) {
       final byteRate = data.getUint32(chunkStart + 8, Endian.little);
       blockAlign = data.getUint16(chunkStart + 12, Endian.little);
       bitsPerSample = data.getUint16(chunkStart + 14, Endian.little);
+      if (format == 0xfffe) {
+        isExtensible = true;
+        if (chunkLength < 40 ||
+            data.getUint16(chunkStart + 16, Endian.little) < 22 ||
+            data.getUint16(chunkStart + 16, Endian.little) !=
+                chunkLength - 18 ||
+            data.getUint16(chunkStart + 18, Endian.little) > bitsPerSample) {
+          throw StateError('$label has an invalid extensible PCM format.');
+        }
+        final mask = data.getUint32(chunkStart + 20, Endian.little);
+        var remaining = mask;
+        var count = 0;
+        while (remaining != 0) {
+          remaining &= remaining - 1;
+          count++;
+        }
+        const tail = [0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71];
+        if ((mask & ~0x3ffff) != 0 ||
+            (mask != 0 && count != channels) ||
+            !listEquals(
+                bytes.sublist(chunkStart + 28, chunkStart + 40), tail)) {
+          throw StateError(
+              '$label has an invalid extensible subtype or channel mask.');
+        }
+        format = data.getUint32(chunkStart + 24, Endian.little);
+        if ((format == 1 && ![8, 16, 24, 32].contains(bitsPerSample)) ||
+            (format == 3 && ![32, 64].contains(bitsPerSample))) {
+          throw StateError(
+              '$label has an unsupported extensible sample width.');
+        }
+      }
       if ((format != 1 && format != 3) ||
           (format == 3 && bitsPerSample != 32 && bitsPerSample != 64) ||
           channels == 0 ||
@@ -1809,6 +2478,7 @@ _PcmWav _parsePcmWav(Uint8List bytes, String label) {
   }
   return _PcmWav(
     format: format,
+    isExtensible: isExtensible,
     sampleRate: sampleRate,
     channels: channels,
     bitsPerSample: bitsPerSample,
@@ -1871,6 +2541,7 @@ class _RustPcmAudio {
 class _PcmWav {
   const _PcmWav({
     required this.format,
+    required this.isExtensible,
     required this.sampleRate,
     required this.channels,
     required this.bitsPerSample,
@@ -1878,6 +2549,7 @@ class _PcmWav {
   });
 
   final int format;
+  final bool isExtensible;
   final int sampleRate;
   final int channels;
   final int bitsPerSample;

@@ -44,6 +44,13 @@ claim that the behavior is already implemented. Linked issues track the work.
   highlight and pass the Flite tests without relaxing their timing checks.
 - In the in-progress implementation, managed word highlights are unavailable
   on iOS and other platforms without the native position snapshot.
+- In the in-progress Markdown implementation, Piper does not provide word
+  markers for formatted content, so exact word highlighting and seeking are
+  unavailable for that voice. Unsupported platform WAV formats fail rather than
+  omit required pauses.
+- Removing formatting can leave literal characters, such as paired asterisks,
+  that formatted playback later interprets as Markdown. The action must not
+  change the saved reading setting; this ambiguity still needs a solution.
 - Stop, visual contrast, automatic scrolling, and Markdown behavior are tracked
   by the issues linked below. An issue remains open until its behavior is
   verified, not merely implemented.
