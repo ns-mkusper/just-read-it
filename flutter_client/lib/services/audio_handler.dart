@@ -1512,33 +1512,64 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
     int? chunkIndex,
     bool Function()? isCancelled,
   }) {
+    final traceSession = highlightTraceSession;
+    if (traceSession != null) {
+      recordHighlightTrace(
+          stage: 'word_seek_start',
+          session: traceSession,
+          generation: _sourceGeneration,
+          revision: _snapshotRevision,
+          position: position,
+          index: chunkIndex);
+    }
     _highlightStopped = false;
     _invalidateNativeSnapshot(clearHighlight: true);
     final generation = _sourceGeneration;
     return _queuePosition(() async {
-      if (_sourceInvalidated ||
-          _player.processingState == ProcessingState.idle ||
-          _player.processingState == ProcessingState.loading ||
-          generation != _sourceGeneration ||
-          (isCancelled?.call() ?? false)) {
-        return false;
-      }
-      resetStopSequence();
-      final playlist = _activePlaylist;
-      if (playlist == null) {
-        await _player.seek(position);
-      } else {
-        final seekIndex = chunkIndex ?? _player.currentIndex ?? 0;
-        if (seekIndex < 0 || seekIndex >= playlist.children.length) {
-          throw StateError('Audio for the selected word is still buffering.');
+      var reason = 'rejected';
+      var traceIndex = chunkIndex;
+      try {
+        if (_sourceInvalidated ||
+            _player.processingState == ProcessingState.idle ||
+            _player.processingState == ProcessingState.loading ||
+            generation != _sourceGeneration ||
+            (isCancelled?.call() ?? false)) {
+          return false;
         }
-        await _player.seek(position, index: seekIndex);
+        resetStopSequence();
+        final playlist = _activePlaylist;
+        if (playlist == null) {
+          await _player.seek(position);
+        } else {
+          final seekIndex = chunkIndex ?? _player.currentIndex ?? 0;
+          traceIndex = seekIndex;
+          if (seekIndex < 0 || seekIndex >= playlist.children.length) {
+            throw StateError('Audio for the selected word is still buffering.');
+          }
+          await _player.seek(position, index: seekIndex);
+        }
+        final sought = !_sourceInvalidated &&
+            _player.processingState != ProcessingState.idle &&
+            _player.processingState != ProcessingState.loading &&
+            generation == _sourceGeneration &&
+            !(isCancelled?.call() ?? false);
+        reason = sought ? 'completed' : 'rejected';
+        return sought;
+      } catch (_) {
+        reason = 'error';
+        rethrow;
+      } finally {
+        if (traceSession != null) {
+          recordHighlightTrace(
+              stage: 'word_seek_end',
+              session: traceSession,
+              generation: generation,
+              revision: _snapshotRevision,
+              position: position,
+              index: traceIndex,
+              reason: reason);
+        }
       }
-      return !_sourceInvalidated &&
-          _player.processingState != ProcessingState.idle &&
-          _player.processingState != ProcessingState.loading &&
-          generation == _sourceGeneration &&
-          !(isCancelled?.call() ?? false);
     });
   }
 

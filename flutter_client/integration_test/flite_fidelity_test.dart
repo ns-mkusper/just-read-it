@@ -861,8 +861,56 @@ Future<double> _expectSourceSeek(
     List<TextWordBoundary> words,
     int word,
     int chunkIndex) async {
-  await container.read(ttsServiceProvider).seekToWord(word);
-  return _expectSeekResult(container, handler, chunk, words, word, chunkIndex);
+  final timing = sourceTimingForWord(chunk, words[word])!;
+  return _traceSourceSeek(handler, timing, chunkIndex, () async {
+    await container.read(ttsServiceProvider).seekToWord(word);
+    return _expectSeekResult(
+        container, handler, chunk, words, word, chunkIndex);
+  });
+}
+
+Future<T> _traceSourceSeek<T>(TtsAudioHandler handler, SpokenWordTiming timing,
+    int chunkIndex, Future<T> Function() action) async {
+  handler.enableSnapshotDiagnostics(true);
+  handler.enableHighlightTrace(capacity: 512);
+  try {
+    return await action();
+  } catch (error, stack) {
+    final trace = handler.highlightTrace;
+    final counters = handler.snapshotDiagnostics;
+    final diagnostic = await handler.readSourcePositionSnapshot();
+    Duration? target;
+    try {
+      target = handler.sourceSeekPosition(timing.start, timing.end);
+    } catch (_) {
+      // Preserve the original test failure if the target itself was invalid.
+    }
+    debugPrintSynchronously('JRI_FLITE_SEEK_FAILURE '
+        'index=$chunkIndex startUs=${timing.start.inMicroseconds} '
+        'boundUs=${timing.end.inMicroseconds} reliableEnd=${timing.hasReliableEnd} '
+        'targetUs=${target?.inMicroseconds} '
+        'diagnosticIndex=${diagnostic?.index} '
+        'diagnosticPositionUs=${diagnostic?.position.inMicroseconds} '
+        'playing=${handler.playbackState.value.playing} '
+        'processing=${handler.playbackState.value.processingState} '
+        'dropped=${trace.dropped} counters=$counters');
+    for (final entry in trace.entries) {
+      debugPrintSynchronously('JRI_FLITE_SEEK_TRACE '
+          'seq=${entry.sequence} tUs=${entry.time.inMicroseconds} '
+          'stage=${entry.stage} event=${entry.eventId} request=${entry.requestId} '
+          'generation=${entry.generation} revision=${entry.revision} '
+          'reason=${entry.reason} elapsedUs=${entry.elapsed?.inMicroseconds} '
+          'index=${entry.index} positionUs=${entry.position?.inMicroseconds} '
+          'nativePlaying=${entry.nativePlaying} '
+          'range=${entry.rangeStart}:${entry.rangeEnd} '
+          'previous=${entry.previousStart}:${entry.previousEnd} '
+          'changed=${entry.changed} incomplete=${entry.incomplete}');
+    }
+    Error.throwWithStackTrace(error, stack);
+  } finally {
+    handler.disableHighlightTrace();
+    handler.enableSnapshotDiagnostics(false);
+  }
 }
 
 Future<SourcePositionSnapshot> _waitForFreshSnapshot(
@@ -941,8 +989,10 @@ Future<void> _expectOnsetOnlySeek(
       ]);
   container.read(sourceTimingChunksProvider.notifier).state = [testChunk];
   try {
-    await container.read(ttsServiceProvider).seekToWord(word);
-    await _expectSeekResult(container, handler, testChunk, words, word, 0);
+    await _traceSourceSeek(handler, onsetOnly, 0, () async {
+      await container.read(ttsServiceProvider).seekToWord(word);
+      await _expectSeekResult(container, handler, testChunk, words, word, 0);
+    });
   } finally {
     container.read(sourceTimingChunksProvider.notifier).state = original;
   }
