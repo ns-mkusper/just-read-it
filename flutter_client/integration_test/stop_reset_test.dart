@@ -1,9 +1,12 @@
+import 'dart:io';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 import 'package:just_read_it/services/audio_handler.dart';
+import 'package:just_read_it/services/markdown_reading_preference.dart';
 import 'package:just_read_it/services/text_analysis.dart';
 import 'package:just_read_it/services/tts_service.dart';
 import 'package:just_read_it/ui/player_screen.dart';
@@ -11,7 +14,10 @@ import 'package:just_read_it/ui/player_screen.dart';
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
 
-  testWidgets('Stop twice rewinds real audio, display and subsequent Play',
+  const literalMode = bool.fromEnvironment('JRI_STOP_LITERAL_MODE');
+  const modeName = literalMode ? 'literal' : 'default formatted';
+  testWidgets(
+      'Stop twice rewinds real audio, display and subsequent Play ($modeName)',
       (tester) async {
     await tester.runAsync(() async {
       final elapsed = Stopwatch()..start();
@@ -29,8 +35,33 @@ void main() {
       22,
       'A short phrase followed by a remarkably long expression.',
     ).join(' ');
-    final container = ProviderContainer();
-    addTearDown(container.dispose);
+    final preferenceDirectory = await tester
+        .runAsync(() => Directory.systemTemp.createTemp('jri_stop_mode_'));
+    expect(preferenceDirectory, isNotNull);
+    final container = ProviderContainer(overrides: [
+      markdownReadingPreferenceRepositoryProvider.overrideWithValue(
+          MarkdownReadingPreferenceRepository(
+              directory: Future.value(preferenceDirectory!))),
+    ]);
+    addTearDown(() async {
+      container.dispose();
+      if (await preferenceDirectory.exists()) {
+        await preferenceDirectory.delete(recursive: true);
+      }
+    });
+    await tester.runAsync(() async {
+      final mode = container.read(markdownReadingModeProvider.notifier);
+      await mode.ready;
+      expect(container.read(markdownReadingModeProvider),
+          MarkdownReadingMode.formatted,
+          reason: 'A fresh preference must default to formatted Markdown');
+      if (literalMode) await mode.setMode(MarkdownReadingMode.literal);
+      expect(
+          container.read(markdownReadingModeProvider),
+          literalMode
+              ? MarkdownReadingMode.literal
+              : MarkdownReadingMode.formatted);
+    });
     await tester.pumpWidget(UncontrolledProviderScope(
       container: container,
       child: MaterialApp(home: PlayerScreen(text: text)),
@@ -72,6 +103,14 @@ void main() {
         await Future<void>.delayed(const Duration(milliseconds: 50));
       }
       expect(container.read(wordChunkDurationsProvider).length, greaterThan(1));
+      final document = container.read(markdownSessionProvider);
+      if (literalMode) {
+        expect(document, isNull);
+      } else {
+        expect(document, isNotNull);
+        expect(document!.speech, text);
+        expect(document.displayText, text);
+      }
       await handler.pause();
       final offsets = container.read(wordChunkOffsetsProvider);
       final counts = container.read(wordChunkWordCountsProvider);
@@ -126,11 +165,11 @@ void main() {
         .first
         .toRect();
     final wordCenter = paragraph.localToGlobal(box.center);
-    expect(
-        tester
-            .getRect(find.byKey(const Key('player.highlight.text')))
-            .contains(wordCenter),
-        isTrue,
+    const viewKey = literalMode
+        ? Key('player.highlight.text')
+        : Key('player.markdown.text');
+    expect(find.byKey(viewKey), findsOneWidget);
+    expect(tester.getRect(find.byKey(viewKey)).contains(wordCenter), isTrue,
         reason: 'The stopped reading position should be visible');
 
     await tester.tap(find.byKey(const Key('player.pause')));
@@ -180,7 +219,7 @@ void main() {
     expect(handler.position, greaterThan(Duration.zero));
     expect(handler.position, lessThan(const Duration(seconds: 2)));
     await tester.runAsync(() => handler.hardStop());
-    debugPrint('JRI_DOUBLE_STOP_RESUME_VALIDATED');
+    debugPrint('JRI_DOUBLE_STOP_RESUME_VALIDATED mode=$modeName');
   });
 }
 

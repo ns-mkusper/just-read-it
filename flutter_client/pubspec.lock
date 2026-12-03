@@ -241,6 +241,13 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "1.0.0+7.7.0"
+  dart_markdown:
+    dependency: "direct main"
+    description:
+      path: "vendor/dart_markdown"
+      relative: true
+    source: path
+    version: "3.1.7"
   dart_style:
     dependency: transitive
     description:

@@ -3,6 +3,20 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <limits.h>
+
+static inline bool JriCiSeekIndexValid(int64_t requested, uint64_t count,
+                                       int64_t current, bool requireCurrent) {
+    return requested >= 0 && requested <= INT_MAX && (uint64_t)requested < count &&
+        (!requireCurrent || requested == current);
+}
+
+static inline bool JriCiSeekSameItem(int64_t requested, uint64_t count,
+                                     int64_t current, bool sameSource,
+                                     bool samePlayerItem) {
+    return JriCiSeekIndexValid(requested, count, current, true) &&
+        sameSource && samePlayerItem;
+}
 
 typedef struct {
     uint64_t generation;

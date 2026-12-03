@@ -233,12 +233,12 @@ void main() {
   test('native proof requires ordered same-item progress and stable pause', () {
     final arm = nativeSample('arm', 0, 1, 1000000);
     final bg = nativeSample('background', 1, 2, 2000000);
-    final fg = nativeSample('foreground', 2, 10, 10000000);
-    final active = nativeSample('active', 3, 11, 11000000);
-    final paused = nativeSample('snapshot', 4, 12, 12000000, playing: false);
-    final still = nativeSample('snapshot', 5, 15, 12000000, playing: false);
-    final resumed = nativeSample('snapshot', 6, 16, 12000000);
-    final progressed = nativeSample('snapshot', 7, 17, 13000000);
+    final fg = nativeSample('foreground', 2, 11, 11000000);
+    final active = nativeSample('active', 3, 12, 12000000);
+    final paused = nativeSample('snapshot', 4, 13, 13000000, playing: false);
+    final still = nativeSample('snapshot', 5, 16, 13000000, playing: false);
+    final resumed = nativeSample('snapshot', 6, 17, 13000000);
+    final progressed = nativeSample('snapshot', 7, 18, 14000000);
     Map<String, Object?> validate(
             {List<IosCiPositionSample>? lifecycle,
             IosCiPositionSample? p,
@@ -252,6 +252,22 @@ void main() {
             stillPaused: s ?? still,
             resumed: r ?? resumed,
             resumedProgress: next ?? progressed);
+    expect(
+        () => validate(lifecycle: [
+              bg,
+              nativeSample('foreground', 2, 10, 10000000,
+                  callback: bg.afterTicks + 7999999999, extraDelay: 20),
+              active
+            ]),
+        throwsStateError);
+    expect(
+        validate(lifecycle: [
+          bg,
+          nativeSample('foreground', 2, 10, 10000000,
+              callback: bg.afterTicks + 8000000000, extraDelay: 20),
+          active
+        ])['lifecycle'],
+        hasLength(3));
     expect(validate()['lifecycle'], hasLength(3));
     expect(
         () => validate(lifecycle: [
