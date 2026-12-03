@@ -12,13 +12,37 @@ claim that the behavior is already implemented. Linked issues track the work.
 - Track visual contrast and automatic scrolling in [issue #20](https://github.com/ns-mkusper/just-read-it/issues/20).
 - Keep the highlighted sentence and word in sync with the spoken audio. A tap
   on a word should seek playback to that word.
-- Target at least 99% of word highlights and word seeks within 120 ms of the
-  corresponding spoken word. Measure against the audio, rather than treating
-  the app's own timing estimates as ground truth. Keep playback responsive.
-- Do not use a highlight-timing or speed heuristic unless it is proven to work
-  for every utterance of the voice and can be reused for other voices. Otherwise,
-  use another method rather than estimated word positions.
+- Target at least 99% of word highlights and word seeks between 30 ms early and
+  50 ms late relative to the acoustic word onset, with median absolute error
+  below 20 ms. Report results separately at 1.0× and 1.5× for the Pixel 9a
+  speaker and Bluetooth headphones. Measure Android multi-word marker spans
+  against the first spoken word's onset.
+- Measure against the audio, rather than treating the app's own timing estimates
+  as ground truth. Report the reference method's uncertainty and keep playback
+  responsive.
+- Do not infer or interpolate word timings for Flite. Use only timings from its
+  synthesized utterance; when a word has no timing, leave its word highlight off.
+- If an Android voice supplies one timing marker for several words, highlight
+  the entire reported range while keeping the sentence highlight. Do not split
+  or re-synthesize the speech, or invent timing inside the range.
+- Follow the actual presented-audio playback clock, including Bluetooth output,
+  without applying a guessed delay. Verify synchronization on the Pixel 9a and
+  its Bluetooth headphones, as well as against the actual synthesized audio.
 - Track synchronization and word seeking in [issue #12](https://github.com/ns-mkusper/just-read-it/issues/12).
+
+## Reported bugs and open verification
+
+- On a Pixel 9a with Bluetooth headphones at 1.5×, Flite highlighting lagged
+  behind speech. The Android default voice lagged even more. The requested
+  timing target has not yet been verified on the Pixel speaker or headphones.
+- In the in-progress implementation, a stale or unavailable playback position
+  can clear the word highlight temporarily. The Flite emulator test still fails
+  when this happens; it is not a measurement of acoustic timing.
+- In the in-progress implementation, managed word highlights are unavailable
+  on iOS and other platforms without the native position snapshot.
+- Stop, visual contrast, automatic scrolling, and Markdown behavior are tracked
+  by the issues linked below. An issue remains open until its behavior is
+  verified, not merely implemented.
 
 ## Stop
 
