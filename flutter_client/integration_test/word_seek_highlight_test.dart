@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -68,6 +68,47 @@ void main() {
     );
   });
 
+  testWidgets('managed source groups remain exact and null clears the word',
+      (tester) async {
+    const text = '😀 Alpha bravo charlie delta. echo foxtrot.';
+    const group = 'bravo charlie delta';
+    final speech = _ControllableSpeechService();
+    final container = ProviderContainer(overrides: [
+      ttsServiceProvider.overrideWith((ref) => speech.bind(ref)),
+      audioHandlerProvider.overrideWithValue(Future.value(
+        TtsAudioHandler(player: _FakeAudioPlayerController()),
+      )),
+    ]);
+    addTearDown(container.dispose);
+    await tester.pumpWidget(UncontrolledProviderScope(
+      container: container,
+      child: const MaterialApp(home: PlayerScreen(text: text)),
+    ));
+    await _pumpUntilFound(
+        tester, find.byKey(const Key('player.highlight.rich_text')));
+    final start = text.indexOf(group);
+    container.read(sourceHighlightManagedProvider.notifier).state = true;
+    container.read(currentWordIndexProvider.notifier).state = 1;
+    container.read(currentSourceHighlightProvider.notifier).state =
+        TextRange(start: start, end: start + group.length);
+    await tester.pump();
+    _expectHighlightedWord(tester, group);
+    _expectSentenceBackground(tester, '😀 Alpha bravo charlie delta.');
+    _expectCurrentWord(tester, group);
+
+    await _tapWord(tester, text, 'echo');
+    await tester.pump();
+    expect(speech.seekRequests, contains(4));
+    _expectHighlightedWord(tester, group);
+    container.read(currentSourceHighlightProvider.notifier).state = null;
+    await tester.pump();
+    final paragraph = tester.renderObject<RenderParagraph>(
+      find.byKey(const Key('player.highlight.rich_text')),
+    );
+    expect((paragraph.parent! as HighlightRenderBox).word, isNull);
+    expect(find.byKey(const Key('player.current_word')), findsNothing);
+  });
+
   testWidgets('scroll follows the reading position across the document',
       (tester) async {
     final text =
@@ -130,15 +171,65 @@ void main() {
             ),
           )
           .first;
-      final cues = container.read(wordCuesProvider);
-      expect(native.wordTimings.length, cues.length);
-      expect(cues[1].localStart.inMicroseconds,
+      expect(container.read(sourceHighlightManagedProvider), isTrue);
+      expect(container.read(wordCuesProvider), isEmpty,
+          reason: 'Flite must not create estimated word cues.');
+      final chunks = container.read(sourceTimingChunksProvider);
+      expect(chunks, hasLength(1));
+      final chunk = chunks.single;
+      expect(chunk.textStart, 0);
+      expect(chunk.textLength, text.length);
+      expect(native.wordTimings.length, greaterThan(1));
+      expect(chunk.timings, hasLength(native.wordTimings.length));
+      for (var i = 0; i < native.wordTimings.length; i++) {
+        final source = chunk.timings[i];
+        final reported = native.wordTimings[i];
+        expect(source.textStart, reported.textStart);
+        expect(source.textEnd, reported.textEnd);
+        expect(source.start.inMicroseconds, reported.startMicros.toInt());
+        expect(source.end.inMicroseconds, reported.endMicros.toInt());
+      }
+      final words = container.read(wordBoundariesProvider);
+      expect(words.length, greaterThan(1));
+      final timing = sourceTimingForWord(chunk, words[1]);
+      expect(timing, isNotNull,
+          reason: 'The tapped word must have an exact source timing.');
+      expect(timing!.start.inMicroseconds,
           native.wordTimings[1].startMicros.toInt());
-      expect(cues[1].localStart.inMicroseconds,
-          isNot(cues.last.localEnd.inMicroseconds ~/ cues.length));
+      final nativeDurationMicros = native.pcm.length *
+          Duration.microsecondsPerSecond ~/
+          native.sampleRate;
+      expect(timing.start.inMicroseconds,
+          isNot(nativeDurationMicros ~/ native.wordTimings.length));
+      expect(timing.hasReliableEnd, isTrue,
+          reason: 'This Flite fixture needs a bounded source interval.');
+      final expectedRange = TextRange(
+        start: chunk.textStart + timing.textStart,
+        end: chunk.textStart + timing.textEnd,
+      );
       await speech.seekToWord(1);
+      final highlightDeadline = Stopwatch()..start();
+      while (container.read(currentSourceHighlightProvider) != expectedRange &&
+          highlightDeadline.elapsed < const Duration(seconds: 3)) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      expect(container.read(currentSourceHighlightProvider), expectedRange,
+          reason: 'A fresh native snapshot must update the source highlight.');
       expect(container.read(currentWordIndexProvider), 1);
-      expect((handler.position - cues[1].localStart).abs(),
+      SourcePositionSnapshot? snapshot;
+      final snapshotDeadline = Stopwatch()..start();
+      while (snapshot == null &&
+          snapshotDeadline.elapsed < const Duration(seconds: 3)) {
+        snapshot = await handler.readSourcePositionSnapshot();
+        if (snapshot == null) {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+      }
+      expect(snapshot, isNotNull,
+          reason: 'The seek must have a fresh native position snapshot.');
+      expect(snapshot!.index, 0);
+      expect(sourceRangeAtPosition(chunk, snapshot.position), expectedRange);
+      expect((snapshot.position - timing.start).abs(),
           lessThan(const Duration(milliseconds: 250)));
       await handler.hardStop();
       debugPrint('JRI_REAL_FLITE_WORD_SEEK_VALIDATED');
@@ -214,8 +305,8 @@ void _expectHighlightedWord(WidgetTester tester, String word) {
       .text
       .toPlainText();
   final layer = paragraph.parent! as HighlightRenderBox;
-  expect(layer.word.textInside(text), word);
-  final boxes = paragraph.getBoxesForSelection(layer.word);
+  expect(layer.word!.textInside(text), word);
+  final boxes = paragraph.getBoxesForSelection(layer.word!);
   expect(boxes, isNotEmpty);
   for (final box in boxes) {
     expect(

@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:just_read_it/services/android_tts_timing.dart';
 import 'package:just_read_it/services/text_analysis.dart';
@@ -165,8 +166,7 @@ void main() {
     expect(cues[1].localStart, const Duration(seconds: 2));
   });
 
-  test('partial Android date markers bound estimates and remain approximate',
-      () {
+  test('Android grouped date markers retain the original source range', () {
     const text = 'On 21 March 2025 today';
     const duration = Duration(seconds: 3);
     final timings = androidWordTimings(
@@ -179,24 +179,18 @@ void main() {
       sampleRate: 24000,
       duration: duration,
     );
-    final cues = alignChunkWordCues(
-      cues: buildWordCues(5, duration),
-      chunks: [text],
-      timings: [timings],
-      allowPartial: true,
-    );
-    expect(cues.map((cue) => cue.localStart.inMilliseconds),
-        [100, 575, 1050, 1525, 2000]);
-    expect(cues.map((cue) => cue.hasSourceTiming),
-        [true, false, false, false, true]);
-    expect(fullySourceTimedChunks(cues), isEmpty);
-    expect(seekTargetForWord(4, cues)!.position, const Duration(seconds: 2));
-    expect(
-        wordIndexForChunkPosition(
-            chunkIndex: 0,
-            position: const Duration(milliseconds: 1100),
-            cues: cues),
-        2);
+    final chunk = SourceTimingChunk(
+        textStart: 0,
+        textLength: text.length,
+        timings: validatedSourceTimings(
+            text: text, duration: duration, timings: timings));
+    expect(sourceRangeAtPosition(chunk, const Duration(milliseconds: 1100)),
+        const TextRange(start: 3, end: 16));
+    final words = computeWordBoundaries(text);
+    for (final index in [1, 2, 3]) {
+      expect(sourceTimingForWord(chunk, words[index])!.start,
+          const Duration(milliseconds: 200));
+    }
   });
 
   test('interpolates before and after anchors without changing other chunks',
@@ -292,6 +286,374 @@ void main() {
           estimates.map((cue) => cue.localStart));
       expect(fullySourceTimedChunks(cues), isEmpty);
     }
+  });
+
+  test('source ranges preserve groups and leave timing gaps empty', () {
+    const text = '😀 On 21 March 2025 today';
+    const timings = [
+      SpokenWordTiming(
+          textStart: 3,
+          textEnd: 5,
+          start: Duration(milliseconds: 100),
+          end: Duration(milliseconds: 200)),
+      SpokenWordTiming(
+          textStart: 6,
+          textEnd: 19,
+          start: Duration(milliseconds: 400),
+          end: Duration(milliseconds: 900)),
+      SpokenWordTiming(
+          textStart: 20,
+          textEnd: 25,
+          start: Duration(seconds: 1),
+          end: Duration(milliseconds: 1300)),
+    ];
+    final chunk = SourceTimingChunk(
+      textStart: 10,
+      textLength: text.length,
+      timings: validatedSourceTimings(
+          text: text, duration: const Duration(seconds: 2), timings: timings),
+    );
+    expect(sourceRangeAtPosition(chunk, Duration.zero), isNull);
+    expect(sourceRangeAtPosition(chunk, const Duration(milliseconds: 100)),
+        const TextRange(start: 13, end: 15));
+    expect(sourceRangeAtPosition(chunk, const Duration(milliseconds: 200)),
+        isNull);
+    expect(sourceRangeAtPosition(chunk, const Duration(milliseconds: 400)),
+        const TextRange(start: 16, end: 29));
+    expect(sourceRangeAtPosition(chunk, const Duration(milliseconds: 900)),
+        isNull);
+    final words = computeWordBoundaries('          $text');
+    const group = TextRange(start: 16, end: 29);
+    expect(firstWordForSourceRange(group, words), 1);
+    expect(sourceTimingForWord(chunk, words[1]), same(timings[1]));
+    expect(sourceTimingForWord(chunk, words[2]), same(timings[1]));
+    expect(sourceTimingForWord(chunk, words[3]), same(timings[1]));
+  });
+
+  test('start-based source lookup holds exact ranges across gaps and bounds',
+      () {
+    const text = 'first missing group of words after';
+    const timings = [
+      SpokenWordTiming(
+          textStart: 0,
+          textEnd: 5,
+          start: Duration(milliseconds: 100),
+          end: Duration(milliseconds: 200)),
+      SpokenWordTiming(
+          textStart: 14,
+          textEnd: 28,
+          start: Duration(milliseconds: 500),
+          end: Duration(milliseconds: 800),
+          hasReliableEnd: false),
+      SpokenWordTiming(
+          textStart: 29,
+          textEnd: 34,
+          start: Duration(seconds: 1),
+          end: Duration(milliseconds: 1200)),
+    ];
+    final chunk = SourceTimingChunk(
+      textStart: 11,
+      textLength: text.length,
+      timings: validatedSourceTimings(
+          text: text, duration: const Duration(seconds: 2), timings: timings),
+    );
+    expect(chunk.timings, hasLength(3));
+    for (final millis in [-1, 0, 99]) {
+      expect(
+          sourceRangeAtOrBeforePosition(chunk, Duration(milliseconds: millis)),
+          isNull);
+    }
+    for (final millis in [100, 199, 200, 499]) {
+      expect(
+          sourceRangeAtOrBeforePosition(chunk, Duration(milliseconds: millis)),
+          const TextRange(start: 11, end: 16),
+          reason: 'No start is invented for the missing word');
+    }
+    for (final millis in [500, 799, 800, 999]) {
+      expect(
+          sourceRangeAtOrBeforePosition(chunk, Duration(milliseconds: millis)),
+          const TextRange(start: 25, end: 39),
+          reason: 'The grouped engine range remains intact');
+    }
+    for (final millis in [1000, 1200, 2000, 3000]) {
+      expect(
+          sourceRangeAtOrBeforePosition(chunk, Duration(milliseconds: millis)),
+          const TextRange(start: 40, end: 45));
+    }
+    expect(sourceRangeAtPosition(chunk, const Duration(milliseconds: 200)),
+        isNull);
+    expect(
+        sourceRangeAtPosition(chunk, const Duration(milliseconds: 600)), isNull,
+        reason: 'The existing strict interval lookup remains unchanged');
+  });
+
+  test('start-based grouped ranges retain document-global UTF-16 offsets', () {
+    const text = '😀 one two';
+    final timings = validatedSourceTimings(
+      text: text,
+      duration: const Duration(seconds: 1),
+      timings: const [
+        SpokenWordTiming(
+            textStart: 3,
+            textEnd: 10,
+            start: Duration(milliseconds: 100),
+            end: Duration(milliseconds: 200),
+            hasReliableEnd: false),
+      ],
+    );
+    final chunk = SourceTimingChunk(
+        textStart: 20, textLength: text.length, timings: timings);
+    expect(timings, hasLength(1));
+    expect(
+        sourceRangeAtOrBeforePosition(chunk, const Duration(milliseconds: 100)),
+        const TextRange(start: 23, end: 30));
+    expect(
+        sourceRangeAtOrBeforePosition(chunk, const Duration(milliseconds: 900)),
+        const TextRange(start: 23, end: 30));
+  });
+
+  test('start-based source lookup handles empty and rejected timings', () {
+    final empty = SourceTimingChunk(textStart: 0, textLength: 3);
+    expect(sourceRangeAtOrBeforePosition(empty, Duration.zero), isNull);
+    expect(
+        sourceRangeAtOrBeforePosition(empty, const Duration(days: 1)), isNull);
+    final rejected = validatedSourceTimings(
+      text: 'one',
+      duration: const Duration(seconds: 1),
+      timings: const [
+        SpokenWordTiming(
+            textStart: 0,
+            textEnd: 3,
+            start: Duration(milliseconds: -1),
+            end: Duration(milliseconds: 100)),
+      ],
+    );
+    final chunk =
+        SourceTimingChunk(textStart: 0, textLength: 3, timings: rejected);
+    expect(sourceRangeAtOrBeforePosition(chunk, const Duration(seconds: 1)),
+        isNull);
+  });
+
+  test('start-based lookup matches ordered starts over a long chunk', () {
+    const count = 512;
+    final text = List.filled(count, 'x ').join();
+    final timings = [
+      for (var i = 0; i < count; i++)
+        SpokenWordTiming(
+          textStart: i * 2,
+          textEnd: i * 2 + 1,
+          start: Duration(microseconds: i * 3000 + 1000),
+          end: Duration(microseconds: i * 3000 + 2000),
+        ),
+    ];
+    final chunk = SourceTimingChunk(
+      textStart: 5,
+      textLength: text.length,
+      timings: validatedSourceTimings(
+          text: text, duration: const Duration(seconds: 2), timings: timings),
+    );
+    expect(chunk.timings, hasLength(count));
+    for (var micros = 0; micros < 1540000; micros += 997) {
+      final index = ((micros - 1000) ~/ 3000).clamp(0, count - 1);
+      final expected = micros < 1000
+          ? null
+          : TextRange(start: 5 + index * 2, end: 6 + index * 2);
+      expect(
+          sourceRangeAtOrBeforePosition(chunk, Duration(microseconds: micros)),
+          expected,
+          reason: 'position $micros µs');
+    }
+  });
+
+  test('unknown ends keep exact onsets seekable without active highlights', () {
+    const text = 'one two three four five';
+    const timings = [
+      SpokenWordTiming(
+          textStart: 0,
+          textEnd: 3,
+          start: Duration(milliseconds: 100),
+          end: Duration(milliseconds: 300)),
+      SpokenWordTiming(
+          textStart: 4,
+          textEnd: 13,
+          start: Duration(milliseconds: 400),
+          end: Duration(seconds: 1),
+          hasReliableEnd: false),
+      SpokenWordTiming(
+          textStart: 14,
+          textEnd: 18,
+          start: Duration(seconds: 1),
+          end: Duration(milliseconds: 1300)),
+      SpokenWordTiming(
+          textStart: 19,
+          textEnd: 23,
+          start: Duration(milliseconds: 1500),
+          end: Duration(seconds: 2),
+          hasReliableEnd: false),
+    ];
+    final validated = validatedSourceTimings(
+        text: text, duration: const Duration(seconds: 2), timings: timings);
+    expect(validated, hasLength(4));
+    expect(validated.map((timing) => timing.hasReliableEnd),
+        [true, false, true, false]);
+    final chunk = SourceTimingChunk(
+        textStart: 0, textLength: text.length, timings: validated);
+    expect(sourceRangeAtPosition(chunk, const Duration(milliseconds: 299)),
+        const TextRange(start: 0, end: 3));
+    for (final millis in [300, 400, 700, 999]) {
+      expect(
+          sourceRangeAtPosition(chunk, Duration(milliseconds: millis)), isNull,
+          reason: 'No reliable end at $millis ms');
+    }
+    expect(sourceRangeAtPosition(chunk, const Duration(seconds: 1)),
+        const TextRange(start: 14, end: 18));
+    for (final millis in [1300, 1500, 1999, 2000]) {
+      expect(
+          sourceRangeAtPosition(chunk, Duration(milliseconds: millis)), isNull,
+          reason: 'No reliable end at $millis ms');
+    }
+    final words = computeWordBoundaries(text);
+    for (final index in [1, 2]) {
+      final timing = sourceTimingForWord(chunk, words[index]);
+      expect(timing, same(timings[1]));
+      expect(timing!.start, const Duration(milliseconds: 400));
+      expect(timing.hasReliableEnd, isFalse);
+    }
+    expect(sourceTimingForWord(chunk, words[4])!.start,
+        const Duration(milliseconds: 1500));
+  });
+
+  test('unknown end bounds still require valid ordered source timings', () {
+    const first = SpokenWordTiming(
+        textStart: 0,
+        textEnd: 3,
+        start: Duration(milliseconds: 100),
+        end: Duration(milliseconds: 600),
+        hasReliableEnd: false);
+    final invalidCases = <List<SpokenWordTiming>>[
+      [
+        first,
+        const SpokenWordTiming(
+            textStart: 4,
+            textEnd: 7,
+            start: Duration(milliseconds: 500),
+            end: Duration(milliseconds: 900)),
+      ],
+      const [
+        SpokenWordTiming(
+            textStart: 0,
+            textEnd: 3,
+            start: Duration(milliseconds: 100),
+            end: Duration(milliseconds: 100),
+            hasReliableEnd: false),
+      ],
+      const [
+        SpokenWordTiming(
+            textStart: 0,
+            textEnd: 3,
+            start: Duration(milliseconds: 100),
+            end: Duration(seconds: 3),
+            hasReliableEnd: false),
+      ],
+      const [
+        SpokenWordTiming(
+            textStart: 0,
+            textEnd: 3,
+            start: Duration(milliseconds: -1),
+            end: Duration(milliseconds: 500),
+            hasReliableEnd: false),
+      ],
+    ];
+    for (final timings in invalidCases) {
+      expect(
+          validatedSourceTimings(
+              text: 'one two',
+              duration: const Duration(seconds: 2),
+              timings: timings),
+          isEmpty);
+    }
+  });
+
+  test('source timings reject invalid and overlapping intervals', () {
+    const good = SpokenWordTiming(
+        textStart: 0,
+        textEnd: 3,
+        start: Duration(milliseconds: 100),
+        end: Duration(milliseconds: 500));
+    final cases = <List<SpokenWordTiming>>[
+      [good, good],
+      [
+        good,
+        const SpokenWordTiming(
+            textStart: 4,
+            textEnd: 7,
+            start: Duration(milliseconds: 400),
+            end: Duration(seconds: 1))
+      ],
+      [
+        good,
+        const SpokenWordTiming(
+            textStart: 4,
+            textEnd: 7,
+            start: Duration(seconds: 1),
+            end: Duration(seconds: 4))
+      ],
+      [
+        const SpokenWordTiming(
+            textStart: 0,
+            textEnd: 3,
+            start: Duration(milliseconds: -1),
+            end: Duration(seconds: 1))
+      ],
+      [
+        const SpokenWordTiming(
+            textStart: 0,
+            textEnd: 3,
+            start: Duration(seconds: 1),
+            end: Duration(seconds: 1))
+      ],
+    ];
+    for (final timings in cases) {
+      expect(
+          validatedSourceTimings(
+              text: 'one two',
+              duration: const Duration(seconds: 2),
+              timings: timings),
+          isEmpty);
+    }
+    expect(
+        validatedSourceTimings(
+            text: '😀 x',
+            duration: const Duration(seconds: 1),
+            timings: const [
+              SpokenWordTiming(
+                  textStart: 1,
+                  textEnd: 2,
+                  start: Duration.zero,
+                  end: Duration(milliseconds: 100))
+            ]),
+        isEmpty);
+  });
+
+  test('uncovered and partially covered words have no source seek', () {
+    final words = computeWordBoundaries('first middle last');
+    final chunk =
+        SourceTimingChunk(textStart: 0, textLength: 17, timings: const [
+      SpokenWordTiming(
+          textStart: 0,
+          textEnd: 5,
+          start: Duration(milliseconds: 100),
+          end: Duration(milliseconds: 300)),
+      SpokenWordTiming(
+          textStart: 13,
+          textEnd: 16,
+          start: Duration(seconds: 1),
+          end: Duration(seconds: 2)),
+    ]);
+    expect(sourceTimingForWord(chunk, words[0])!.start,
+        const Duration(milliseconds: 100));
+    expect(sourceTimingForWord(chunk, words[1]), isNull);
+    expect(sourceTimingForWord(chunk, words[2]), isNull);
   });
 
   test('seekTargetForWord returns chunk-local seek target', () {

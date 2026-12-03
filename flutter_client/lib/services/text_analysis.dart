@@ -1,5 +1,7 @@
 import 'dart:math';
 
+import 'package:flutter/services.dart';
+
 /// Represents the character range for a single word token.
 class TextWordBoundary {
   const TextWordBoundary({
@@ -53,12 +55,142 @@ class SpokenWordTiming {
     required this.textEnd,
     required this.start,
     required this.end,
+    this.hasReliableEnd = true,
   });
 
   final int textStart;
   final int textEnd;
+
+  /// Source-reported onset, independent of whether an end is known.
   final Duration start;
+
+  /// The source interval end, or a measured upper bound when the end is unknown.
   final Duration end;
+
+  /// Whether [end] can be used as the end of an active highlight.
+  final bool hasReliableEnd;
+}
+
+/// Exact text offsets and source timings for one queued synthesis request.
+class SourceTimingChunk {
+  SourceTimingChunk({
+    required this.textStart,
+    required this.textLength,
+    List<SpokenWordTiming> timings = const [],
+  }) : timings = List.unmodifiable(timings);
+
+  final int textStart;
+  final int textLength;
+  final List<SpokenWordTiming> timings;
+}
+
+/// Reject ambiguous or malformed source sequences rather than guessing.
+List<SpokenWordTiming> validatedSourceTimings({
+  required String text,
+  required Duration duration,
+  required List<SpokenWordTiming> timings,
+}) {
+  var previousTextEnd = 0;
+  var previousEnd = Duration.zero;
+  for (final timing in timings) {
+    if (timing.textStart < previousTextEnd ||
+        timing.textEnd <= timing.textStart ||
+        timing.textEnd > text.length ||
+        _splitsUtf16Pair(text, timing.textStart) ||
+        _splitsUtf16Pair(text, timing.textEnd) ||
+        timing.start < previousEnd ||
+        timing.end <= timing.start ||
+        timing.end > duration) {
+      return const [];
+    }
+    previousTextEnd = timing.textEnd;
+    previousEnd = timing.end;
+  }
+  return List.unmodifiable(timings);
+}
+
+bool _splitsUtf16Pair(String text, int offset) {
+  if (offset <= 0 || offset >= text.length) return false;
+  final before = text.codeUnitAt(offset - 1);
+  final after = text.codeUnitAt(offset);
+  return before >= 0xd800 &&
+      before <= 0xdbff &&
+      after >= 0xdc00 &&
+      after <= 0xdfff;
+}
+
+/// The source range active at this chunk-local position, or null when no
+/// reliable highlight interval covers it.
+TextRange? sourceRangeAtPosition(SourceTimingChunk chunk, Duration position) {
+  var low = 0;
+  var high = chunk.timings.length;
+  while (low < high) {
+    final mid = (low + high) ~/ 2;
+    if (chunk.timings[mid].start <= position) {
+      low = mid + 1;
+    } else {
+      high = mid;
+    }
+  }
+  if (low == 0) return null;
+  final timing = chunk.timings[low - 1];
+  if (!timing.hasReliableEnd || position >= timing.end) return null;
+  return TextRange(
+      start: chunk.textStart + timing.textStart,
+      end: chunk.textStart + timing.textEnd);
+}
+
+/// Returns the source range with the latest start at or before [position].
+///
+/// Timings must be ordered and validated. Ends do not affect this lookup; the
+/// caller handles stop, seek, and chunk changes.
+TextRange? sourceRangeAtOrBeforePosition(
+    SourceTimingChunk chunk, Duration position) {
+  var low = 0;
+  var high = chunk.timings.length;
+  while (low < high) {
+    final mid = (low + high) ~/ 2;
+    if (chunk.timings[mid].start <= position) {
+      low = mid + 1;
+    } else {
+      high = mid;
+    }
+  }
+  if (low == 0) return null;
+  final timing = chunk.timings[low - 1];
+  return TextRange(
+      start: chunk.textStart + timing.textStart,
+      end: chunk.textStart + timing.textEnd);
+}
+
+int? firstWordForSourceRange(TextRange range, List<TextWordBoundary> words) {
+  var low = 0;
+  var high = words.length;
+  while (low < high) {
+    final mid = (low + high) ~/ 2;
+    if (words[mid].end <= range.start) {
+      low = mid + 1;
+    } else {
+      high = mid;
+    }
+  }
+  return low < words.length && words[low].start < range.end ? low : null;
+}
+
+/// A tap is seekable only when one source range covers the whole display word.
+/// The onset remains seekable even if the end of the interval is unknown.
+SpokenWordTiming? sourceTimingForWord(
+    SourceTimingChunk chunk, TextWordBoundary word) {
+  final start = word.start - chunk.textStart;
+  final end = word.end - chunk.textStart;
+  SpokenWordTiming? match;
+  for (final timing in chunk.timings) {
+    if (timing.textStart <= start && timing.textEnd >= end) {
+      if (match != null) return null;
+      match = timing;
+    }
+  }
+  return match;
 }
 
 /// Replaces estimated cues with ordered timings from the synthesized audio.

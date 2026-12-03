@@ -1,7 +1,7 @@
 import 'dart:async';
 
 import 'package:audio_service/audio_service.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -33,6 +33,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
   var _transportIntent = 0;
   TtsAudioHandler? _audioHandler;
   var _revealPosition = 0;
+  ({int wordIndex, TextRange range})? _stoppedPosition;
+  var _stoppedPositionGeneration = 0;
   String? _fallbackBoundaryText;
   List<TextWordBoundary>? _fallbackBoundaries;
 
@@ -75,7 +77,13 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
       } else if (!_hasObservedPlayback) {
         return;
       }
-      setState(() => _isPlaying = playing);
+      setState(() {
+        _isPlaying = playing;
+        if (playing && audioHandler.playbackDesired) {
+          _stoppedPosition = null;
+          _stoppedPositionGeneration++;
+        }
+      });
     });
     _playbackStateSub ??= audioHandler.playbackState.listen((state) {
       if (!mounted) return;
@@ -87,6 +95,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
               state.processingState == AudioProcessingState.idle;
       if (!_hasObservedPlayback && !state.playing) {
         return;
+      }
+      if (state.playing && audioHandler.playbackDesired) {
+        _stoppedPosition = null;
+        _stoppedPositionGeneration++;
       }
       if (isStoppedState) {
         setState(() => _isPlaying = false);
@@ -108,6 +120,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
     if (shouldResume) {
       _audioHandler?.resetStopSequence();
       _hasObservedPlayback = true;
+      _stoppedPosition = null;
+      _stoppedPositionGeneration++;
     }
     setState(() => _isPlaying = shouldResume);
     _audioHandler?.setPlaybackDesired(shouldResume);
@@ -150,6 +164,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
 
   Future<void> _seekToWord(int wordIndex) async {
     _audioHandler?.resetStopSequence();
+    _stoppedPositionGeneration++;
+    if (_stoppedPosition != null) setState(() => _stoppedPosition = null);
     final intent = ++_seekIntent;
     ref.read(ttsCancelSeekSignalProvider.notifier).state++;
     try {
@@ -171,7 +187,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
   Future<void> _stopPlayback() async {
     final requestedChunk = _sessionReady ? _audioHandler?.currentIndex : null;
     _seekIntent++;
-    _transportIntent++;
+    final transportIntent = ++_transportIntent;
+    final stoppedPositionGeneration = ++_stoppedPositionGeneration;
     _audioHandler?.setPlaybackDesired(false);
     ref.read(playbackDesiredProvider.notifier).state = false;
     ref.read(ttsCancelSeekSignalProvider.notifier).state++;
@@ -189,19 +206,56 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
         final chunk =
             await audioHandler.stopForUser(preferredChunk: requestedChunk);
         if (!mounted) return;
+        if (transportIntent != _transportIntent ||
+            ref.read(playbackDesiredProvider)) {
+          return;
+        }
+        final managed = ref.read(sourceHighlightManagedProvider);
         final cues = ref.read(wordCuesProvider);
-        if (cues.isNotEmpty) {
-          ref.read(currentWordIndexProvider.notifier).state =
-              wordIndexForChunkPosition(
-            chunkIndex: chunk,
-            position: audioHandler.position,
-            cues: cues,
-          );
+        final offsets = ref.read(wordChunkOffsetsProvider);
+        final counts = ref.read(wordChunkWordCountsProvider);
+        final int? index = managed
+            ? (chunk >= 0 &&
+                    chunk < offsets.length &&
+                    chunk < counts.length &&
+                    counts[chunk] > 0
+                ? offsets[chunk]
+                : null)
+            : (cues.isEmpty
+                ? null
+                : wordIndexForChunkPosition(
+                    chunkIndex: chunk,
+                    position: audioHandler.position,
+                    cues: cues,
+                  ));
+        final boundaries = ref.read(wordBoundariesProvider);
+        final effectiveBoundaries = boundaries.isNotEmpty
+            ? boundaries
+            : (_fallbackBoundaryText == widget.text
+                ? _fallbackBoundaries ?? computeWordBoundaries(widget.text)
+                : computeWordBoundaries(widget.text));
+        final marker = index != null &&
+                index >= 0 &&
+                index < effectiveBoundaries.length &&
+                stoppedPositionGeneration == _stoppedPositionGeneration
+            ? (
+                wordIndex: index,
+                range: TextRange(
+                  start: effectiveBoundaries[index].start,
+                  end: effectiveBoundaries[index].end,
+                ),
+              )
+            : null;
+        if (!managed && index != null) {
+          ref.read(currentWordIndexProvider.notifier).state = index;
         }
         ref.read(ttsStatusProvider.notifier).state = 'Stopped';
         setState(() {
           _isPlaying = false;
-          _revealPosition++;
+          if (stoppedPositionGeneration == _stoppedPositionGeneration) {
+            _stoppedPosition = marker;
+          }
+          if (marker != null || !managed) _revealPosition++;
         });
       });
     } catch (err) {
@@ -266,8 +320,16 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
     ref.listen<TtsConfig>(ttsConfigProvider, (previous, next) {
       unawaited(_applyPlaybackConfigChange(previous, next));
     });
+    ref.listen<String>(ttsStatusProvider, (previous, next) {
+      if (next != 'Stopped' && _stoppedPosition != null) {
+        _stoppedPosition = null;
+        _stoppedPositionGeneration++;
+      }
+    });
 
     final wordIndex = ref.watch(currentWordIndexProvider);
+    final sourceManaged = ref.watch(sourceHighlightManagedProvider);
+    final sourceRange = ref.watch(currentSourceHighlightProvider);
     final voiceBackend = ref.watch(
       ttsConfigProvider.select((config) => config.voice.backend),
     );
@@ -280,16 +342,40 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
     final effectiveBoundaries =
         boundaries.isEmpty ? _fallbackBoundaries! : boundaries;
     final status = ref.watch(ttsStatusProvider);
+    final stoppedPosition = status == 'Stopped' ? _stoppedPosition : null;
     final totalWords = effectiveBoundaries.length;
+    final anchorIndex = stoppedPosition?.wordIndex ?? wordIndex;
     final activeWordIndex =
-        totalWords == 0 ? 0 : wordIndex.clamp(0, totalWords - 1).toInt();
+        totalWords == 0 ? 0 : anchorIndex.clamp(0, totalWords - 1).toInt();
     final currentWord = totalWords == 0 ? 0 : activeWordIndex + 1;
-    final currentWordText = totalWords == 0
+    final anchor =
+        totalWords == 0 ? null : effectiveBoundaries[activeWordIndex];
+    final fallbackRange =
+        anchor == null ? null : TextRange(start: anchor.start, end: anchor.end);
+    final requestedRange = stoppedPosition == null
+        ? (sourceManaged ? sourceRange : fallbackRange)
+        : null;
+    final activeRange = requestedRange != null &&
+            requestedRange.start >= 0 &&
+            requestedRange.end > requestedRange.start &&
+            requestedRange.end <= widget.text.length
+        ? requestedRange
+        : null;
+    final markerRange = stoppedPosition?.range;
+    final positionRange = markerRange != null &&
+            markerRange.start >= 0 &&
+            markerRange.end > markerRange.start &&
+            markerRange.end <= widget.text.length
+        ? markerRange
+        : null;
+    final displayRange = positionRange ?? activeRange;
+    final currentWordText = displayRange == null
         ? ''
-        : widget.text.substring(
-            effectiveBoundaries[activeWordIndex].start,
-            effectiveBoundaries[activeWordIndex].end,
-          );
+        : widget.text.substring(displayRange.start, displayRange.end);
+    final showUnavailable = sourceManaged && sourceRange == null;
+    final showApproximate = !sourceManaged &&
+        (voiceBackend != TtsEngineBackend.fliteClassic || approximateTiming);
+    final detailStyle = Theme.of(context).textTheme.bodySmall;
     final progressValue = totalWords == 0
         ? 0.0
         : (currentWord / totalWords).clamp(0.0, 1.0).toDouble();
@@ -304,6 +390,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
             Text(
               'Word $currentWord of $totalWords',
               key: const Key('player.progress'),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
               style: Theme.of(context).textTheme.bodySmall,
             ),
             const SizedBox(height: 6),
@@ -348,31 +436,67 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
             Text(
               status,
               key: const Key('player.status'),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
               style: Theme.of(context).textTheme.bodyMedium,
             ),
-            if (voiceBackend != TtsEngineBackend.fliteClassic ||
-                approximateTiming) ...[
-              const SizedBox(height: 4),
-              Text(
-                'Word timing is approximate.',
-                key: const Key('player.approximate_timing'),
-                style: Theme.of(context).textTheme.bodySmall,
+            const SizedBox(height: 4),
+            SizedBox(
+              width: double.infinity,
+              child: Stack(
+                key: const Key('player.detail.line'),
+                children: [
+                  ExcludeSemantics(
+                    child: Opacity(
+                      opacity: 0,
+                      child: Text('Ag', maxLines: 1, style: detailStyle),
+                    ),
+                  ),
+                  Positioned.fill(
+                    child: Row(
+                      children: [
+                        if (showUnavailable || showApproximate)
+                          Flexible(
+                            flex: 2,
+                            child: Text(
+                              showUnavailable
+                                  ? 'No timed word currently available.'
+                                  : 'Word timing is approximate.',
+                              key: Key(showUnavailable
+                                  ? 'player.source_timing_unavailable'
+                                  : 'player.approximate_timing'),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: detailStyle,
+                            ),
+                          ),
+                        if ((showUnavailable || showApproximate) &&
+                            currentWordText.isNotEmpty)
+                          const SizedBox(width: 8),
+                        if (currentWordText.isNotEmpty)
+                          Expanded(
+                            child: Text(
+                              '${stoppedPosition == null ? 'Reading' : 'Position'}: $currentWordText',
+                              key: const Key('player.current_word'),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: detailStyle,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
               ),
-            ],
-            if (currentWordText.isNotEmpty) ...[
-              const SizedBox(height: 4),
-              Text(
-                'Reading: $currentWordText',
-                key: const Key('player.current_word'),
-                style: Theme.of(context).textTheme.bodySmall,
-              ),
-            ],
+            ),
             const SizedBox(height: 12),
             Expanded(
               child: _HighlightedText(
                 key: const Key('player.highlight.text'),
                 text: widget.text,
                 activeIndex: activeWordIndex,
+                activeRange: activeRange,
+                positionRange: positionRange,
                 revealPosition: _revealPosition,
                 boundaries: effectiveBoundaries,
                 onWordTap: _seekToWord,
@@ -390,6 +514,8 @@ class _HighlightedText extends StatefulWidget {
     super.key,
     required this.text,
     required this.activeIndex,
+    required this.activeRange,
+    required this.positionRange,
     required this.revealPosition,
     required this.boundaries,
     required this.onWordTap,
@@ -397,6 +523,8 @@ class _HighlightedText extends StatefulWidget {
 
   final String text;
   final int activeIndex;
+  final TextRange? activeRange;
+  final TextRange? positionRange;
   final int revealPosition;
   final List<TextWordBoundary> boundaries;
   final ValueChanged<int> onWordTap;
@@ -415,6 +543,9 @@ class _HighlightedTextState extends State<_HighlightedText> {
   void initState() {
     super.initState();
     _indexSentences();
+    WidgetsBinding.instance.addPostFrameCallback(
+      (_) => _revealActiveWord(forceAnchor: true),
+    );
   }
 
   void _indexSentences() {
@@ -438,9 +569,17 @@ class _HighlightedTextState extends State<_HighlightedText> {
         !identical(oldWidget.boundaries, widget.boundaries)) {
       _baseSpan = null;
     }
-    if (oldWidget.revealPosition != widget.revealPosition ||
-        oldWidget.activeIndex != widget.activeIndex) {
-      WidgetsBinding.instance.addPostFrameCallback((_) => _revealActiveWord());
+    final explicitlyReveal = oldWidget.revealPosition != widget.revealPosition;
+    final followAnchor = oldWidget.activeIndex != widget.activeIndex &&
+        widget.activeRange == null &&
+        widget.positionRange == null;
+    if (explicitlyReveal ||
+        followAnchor ||
+        oldWidget.activeRange != widget.activeRange ||
+        oldWidget.positionRange != widget.positionRange) {
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => _revealActiveWord(forceAnchor: explicitlyReveal || followAnchor),
+      );
     }
   }
 
@@ -450,23 +589,28 @@ class _HighlightedTextState extends State<_HighlightedText> {
     super.dispose();
   }
 
-  void _revealActiveWord() {
-    if (!mounted ||
-        !_scrollController.hasClients ||
-        widget.boundaries.isEmpty) {
+  void _revealActiveWord({bool forceAnchor = false}) {
+    if (!mounted || !_scrollController.hasClients) {
       return;
     }
     final paragraph = _findRenderParagraph(context.findRenderObject());
     if (paragraph == null) return;
     final viewport = RenderAbstractViewport.maybeOf(paragraph);
     if (viewport == null) return;
-    final boundary = widget.boundaries[widget.activeIndex];
-    final boxes = paragraph.getBoxesForSelection(
-      TextSelection(baseOffset: boundary.start, extentOffset: boundary.end),
-    );
-    if (boxes.isEmpty) return;
+    final anchor = forceAnchor && widget.boundaries.isNotEmpty
+        ? widget.boundaries[widget.activeIndex]
+        : null;
+    final range = widget.positionRange ??
+        widget.activeRange ??
+        (anchor == null
+            ? null
+            : TextRange(start: anchor.start, end: anchor.end));
+    if (range == null) return;
+    final textPosition = TextPosition(offset: range.start);
+    final caret = paragraph.getOffsetForCaret(textPosition, Rect.zero);
+    final height = paragraph.getFullHeightForCaret(textPosition);
     final position = _scrollController.position;
-    final rect = boxes.first.toRect();
+    final rect = Rect.fromLTWH(caret.dx, caret.dy, 1, height);
     final topOffset =
         viewport.getOffsetToReveal(paragraph, 0.0, rect: rect).offset;
     final bottomOffset =
@@ -529,12 +673,17 @@ class _HighlightedTextState extends State<_HighlightedText> {
 
   @override
   Widget build(BuildContext context) {
-    if (widget.boundaries.isEmpty) {
+    if (widget.boundaries.isEmpty && widget.activeRange == null) {
       return SingleChildScrollView(
         child: Text(widget.text, style: Theme.of(context).textTheme.bodyLarge),
       );
     }
-    final active = widget.boundaries[widget.activeIndex];
+    final active = widget.boundaries.isEmpty
+        ? widget.activeRange!
+        : TextRange(
+            start: widget.boundaries[widget.activeIndex].start,
+            end: widget.boundaries[widget.activeIndex].end,
+          );
     var low = 0;
     var high = _sentenceEnds.length;
     while (low < high) {
@@ -591,8 +740,18 @@ class _HighlightedTextState extends State<_HighlightedText> {
           child: _HighlightLayer(
             sentence: TextSelection(
                 baseOffset: sentenceStart, extentOffset: sentenceEnd),
-            word: TextSelection(
-                baseOffset: active.start, extentOffset: active.end),
+            word: widget.activeRange == null
+                ? null
+                : TextSelection(
+                    baseOffset: widget.activeRange!.start,
+                    extentOffset: widget.activeRange!.end,
+                  ),
+            position: widget.positionRange == null
+                ? null
+                : TextSelection(
+                    baseOffset: widget.positionRange!.start,
+                    extentOffset: widget.positionRange!.end,
+                  ),
             colors: colors,
             child: RichText(
               key: const Key('player.highlight.rich_text'),
@@ -609,17 +768,20 @@ class _HighlightLayer extends SingleChildRenderObjectWidget {
   const _HighlightLayer({
     required this.sentence,
     required this.word,
+    required this.position,
     required this.colors,
     required super.child,
   });
 
   final TextSelection sentence;
-  final TextSelection word;
+  final TextSelection? word;
+  final TextSelection? position;
   final ColorScheme colors;
 
   @override
   HighlightRenderBox createRenderObject(BuildContext context) =>
-      HighlightRenderBox(sentence: sentence, word: word, colors: colors);
+      HighlightRenderBox(
+          sentence: sentence, word: word, position: position, colors: colors);
 
   @override
   void updateRenderObject(
@@ -627,6 +789,7 @@ class _HighlightLayer extends SingleChildRenderObjectWidget {
     renderObject
       ..sentence = sentence
       ..word = word
+      ..position = position
       ..colors = colors;
   }
 }
@@ -635,19 +798,23 @@ class _HighlightLayer extends SingleChildRenderObjectWidget {
 class HighlightRenderBox extends RenderProxyBox {
   HighlightRenderBox({
     required TextSelection sentence,
-    required TextSelection word,
+    required TextSelection? word,
+    required TextSelection? position,
     required ColorScheme colors,
   })  : _sentence = sentence,
         _word = word,
+        _position = position,
         _colors = colors;
 
   TextSelection _sentence;
-  TextSelection _word;
+  TextSelection? _word;
+  TextSelection? _position;
   ColorScheme _colors;
   _HighlightShape? _sentenceShape;
 
   TextSelection get sentence => _sentence;
-  TextSelection get word => _word;
+  TextSelection? get word => _word;
+  TextSelection? get position => _position;
   ColorScheme get colors => _colors;
 
   set sentence(TextSelection value) {
@@ -657,9 +824,15 @@ class HighlightRenderBox extends RenderProxyBox {
     markNeedsPaint();
   }
 
-  set word(TextSelection value) {
+  set word(TextSelection? value) {
     if (_word == value) return;
     _word = value;
+    markNeedsPaint();
+  }
+
+  set position(TextSelection? value) {
+    if (_position == value) return;
+    _position = value;
     markNeedsPaint();
   }
 
@@ -684,7 +857,12 @@ class HighlightRenderBox extends RenderProxyBox {
     }
     final sentenceShape = _sentenceShape ??=
         _HighlightShape(paragraph.getBoxesForSelection(_sentence));
-    final wordShape = _HighlightShape(paragraph.getBoxesForSelection(_word));
+    final wordShape = _word == null
+        ? null
+        : _HighlightShape(paragraph.getBoxesForSelection(_word!));
+    final positionShape = _position == null
+        ? null
+        : _HighlightShape(paragraph.getBoxesForSelection(_position!));
     final canvas = context.canvas;
     void paintBackground(_HighlightShape shape, Color color) {
       canvas.save();
@@ -696,7 +874,7 @@ class HighlightRenderBox extends RenderProxyBox {
     // Keep the paragraph's layout and semantics unchanged; repaint the same
     // paragraph through selection clips to apply contrasting foreground colors.
     paintBackground(sentenceShape, _colors.primaryContainer);
-    paintBackground(wordShape, _colors.primary);
+    if (wordShape != null) paintBackground(wordShape, _colors.primary);
     context.paintChild(paragraph, offset);
 
     void paintForeground(_HighlightShape shape, Color color) {
@@ -713,7 +891,19 @@ class HighlightRenderBox extends RenderProxyBox {
     }
 
     paintForeground(sentenceShape, _colors.onPrimaryContainer);
-    paintForeground(wordShape, _colors.onPrimary);
+    if (wordShape != null) paintForeground(wordShape, _colors.onPrimary);
+    if (positionShape != null) {
+      canvas.save();
+      canvas.translate(offset.dx, offset.dy);
+      canvas.drawPath(
+        positionShape.path,
+        Paint()
+          ..color = _colors.primary
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 2,
+      );
+      canvas.restore();
+    }
   }
 }
 

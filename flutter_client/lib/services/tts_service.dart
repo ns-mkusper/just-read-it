@@ -5,7 +5,9 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_tts/flutter_tts.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path_provider/path_provider.dart';
@@ -28,6 +30,14 @@ final ttsConfigProvider = StateNotifierProvider<TtsConfigNotifier, TtsConfig>((
 });
 
 final currentWordIndexProvider = StateProvider<int>((ref) => 0);
+
+/// Document-global, half-open UTF-16 range reported by the synthesis source.
+final currentSourceHighlightProvider = StateProvider<TextRange?>((ref) => null);
+
+/// When true, a null source range means that no word should be highlighted.
+final sourceHighlightManagedProvider = StateProvider<bool>((ref) => false);
+final sourceTimingChunksProvider =
+    StateProvider<List<SourceTimingChunk>>((ref) => const []);
 final wordBoundariesProvider = StateProvider<List<TextWordBoundary>>(
   (ref) => const [],
 );
@@ -146,17 +156,44 @@ abstract class SpeechService {
   Future<void> seekToWord(int wordIndex);
 }
 
-class TtsService implements SpeechService {
+class _HighlightTraceCause {
+  _HighlightTraceCause(this.event, this.previous, this.next);
+  final SourcePositionEvent? event;
+  final TextRange? previous;
+  final TextRange? next;
+  bool ambiguous = false;
+  int matchingDeliveries = 0;
+}
+
+class TtsService with WidgetsBindingObserver implements SpeechService {
   TtsService(this._ref) {
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    _sourceFramesForeground =
+        lifecycle == null || lifecycle == AppLifecycleState.resumed;
+    WidgetsBinding.instance.addObserver(this);
     _ref.onDispose(() {
       _disposed = true;
       _cancelPendingSeek();
       _positionSub?.cancel();
+      _sourcePositionSub?.cancel();
+      _disposeSourceFrameSampling();
+      WidgetsBinding.instance.removeObserver(this);
+      _highlightTraceHandler?.highlightTraceLifecycle
+          .removeListener(_onHighlightTraceChanged);
+      _highlightTraceSubscription?.close();
       _userStopSub?.cancel();
       _playbackIntentSub?.cancel();
     });
     _ref.listen<int>(ttsStopSignalProvider, (previous, next) {
-      if (previous != next) _cancelPendingSeek();
+      if (previous != next) {
+        _cancelPendingSeek();
+        if (_sourcePositionSub != null) {
+          _sourcePositionSub?.cancel();
+          _sourcePositionSub = null;
+          _disposeSourceFrameSampling();
+          if (!_disposed) _setCurrentSourceHighlight(null);
+        }
+      }
     });
     _ref.listen<int>(ttsCancelSeekSignalProvider, (previous, next) {
       if (previous != next) _cancelPendingSeek();
@@ -200,17 +237,163 @@ class TtsService implements SpeechService {
   bool _disposed = false;
   TtsAudioHandler? _audioHandler;
   StreamSubscription<Duration>? _positionSub;
+  StreamSubscription<SourcePositionEvent>? _sourcePositionSub;
+  StreamController<bool>? _sourceFrameTicks;
+  Ticker? _sourceFrameTicker;
+  StreamSubscription<bool>? _sourceFramePlayingSub;
+  StreamSubscription<dynamic>? _sourceFrameStateSub;
+  TtsAudioHandler? _sourceFrameHandler;
+  bool? _sourceFrameNativePlaying;
+  bool _sourceFramesForeground = true;
+  TtsAudioHandler? _highlightTraceHandler;
+  ProviderSubscription<TextRange?>? _highlightTraceSubscription;
+  int? _highlightTraceObservedSession;
+  _HighlightTraceCause? _highlightTraceCause;
   StreamSubscription<void>? _userStopSub;
   StreamSubscription<bool>? _playbackIntentSub;
-  List<String> _alignedChunks = const [];
-  List<List<SpokenWordTiming>> _alignedTimings = const [];
-  Set<int> _accuratelyTimedChunks = const {};
-  bool _allowPartialAndroidTimings = false;
-  int _currentTimelineChunk = 0;
   Completer<void>? _pendingSeekCancellation;
   Future<void> _androidSynthesisTail = Future<void>.value();
   static const _androidTimingChannel =
       MethodChannel('just_read_it/android_tts_timing');
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final foreground = state == AppLifecycleState.resumed;
+    if (_sourceFramesForeground == foreground) return;
+    _sourceFramesForeground = foreground;
+    if (foreground) _sourceFrameNativePlaying = null;
+    _syncSourceFrameTicker();
+    if (foreground) _sourceFrameTicks?.add(true);
+  }
+
+  void _syncSourceFrameTicker() {
+    final ticker = _sourceFrameTicker;
+    if (ticker == null) return;
+    final shouldTick = !_disposed &&
+        _sourceFramesForeground &&
+        (_sourceFrameHandler?.canPollSourceOnFrame ?? false) &&
+        _sourceFrameNativePlaying != false;
+    if (shouldTick && !ticker.isActive) {
+      ticker.start();
+    } else if (!shouldTick && ticker.isActive) {
+      ticker.stop();
+    }
+  }
+
+  void _disposeSourceFrameSampling() {
+    _sourceFrameTicker?.dispose();
+    _sourceFrameTicker = null;
+    unawaited(_sourceFramePlayingSub?.cancel());
+    _sourceFramePlayingSub = null;
+    unawaited(_sourceFrameStateSub?.cancel());
+    _sourceFrameStateSub = null;
+    unawaited(_sourceFrameTicks?.close());
+    _sourceFrameTicks = null;
+    _sourceFrameHandler = null;
+    _sourceFrameNativePlaying = null;
+  }
+
+  void _onHighlightTraceChanged() {
+    final handler = _highlightTraceHandler;
+    if (_disposed || handler == null) return;
+    if (handler.highlightTraceEnabled) {
+      _ensureHighlightTraceObserver(handler);
+    } else {
+      _highlightTraceSubscription?.close();
+      _highlightTraceSubscription = null;
+      _highlightTraceObservedSession = null;
+    }
+  }
+
+  void _ensureHighlightTraceObserver(TtsAudioHandler handler) {
+    final session = handler.highlightTraceSession;
+    if (session == null) return;
+    if (_highlightTraceSubscription != null) {
+      if (_highlightTraceObservedSession != session) {
+        _highlightTraceObservedSession = session;
+        handler.recordHighlightTrace(stage: 'observer_attached');
+      }
+      return;
+    }
+    _highlightTraceObservedSession = session;
+    _highlightTraceSubscription = _ref.listen<TextRange?>(
+      currentSourceHighlightProvider,
+      (previous, current) {
+        final cause = _highlightTraceCause;
+        final matches = cause != null &&
+            cause.previous == previous &&
+            cause.next == current;
+        if (cause != null) {
+          if (matches) {
+            cause.matchingDeliveries++;
+          } else {
+            cause.ambiguous = true;
+          }
+        }
+        handler.recordHighlightTrace(
+          stage: 'provider_delivery',
+          eventId: matches ? cause.event?.traceId : null,
+          session: matches ? cause.event?.traceSession : null,
+          reason: matches ? 'candidate' : 'unattributed',
+          previousStart: previous?.start,
+          previousEnd: previous?.end,
+          rangeStart: current?.start,
+          rangeEnd: current?.end,
+        );
+      },
+    );
+    handler.recordHighlightTrace(stage: 'observer_attached');
+  }
+
+  void _setCurrentSourceHighlight(TextRange? range,
+      {SourcePositionEvent? sourceEvent}) {
+    final handler = _highlightTraceHandler;
+    if (handler != null) _ensureHighlightTraceObserver(handler);
+    final highlight = _ref.read(currentSourceHighlightProvider.notifier);
+    final previous = highlight.state;
+    final changed = previous != range;
+    if (handler != null && handler.highlightTraceEnabled) {
+      handler.recordHighlightTrace(
+        stage: 'highlight_update',
+        eventId: sourceEvent?.traceId,
+        session: sourceEvent?.traceSession,
+        reason: sourceEvent == null
+            ? 'non_source'
+            : (sourceEvent.traceId == null ? 'untraced_event' : 'source'),
+        previousStart: previous?.start,
+        previousEnd: previous?.end,
+        rangeStart: range?.start,
+        rangeEnd: range?.end,
+        changed: changed,
+      );
+    }
+    if (changed) {
+      final previousCause = _highlightTraceCause;
+      if (previousCause != null) previousCause.ambiguous = true;
+      final cause = handler != null && handler.highlightTraceEnabled
+          ? _HighlightTraceCause(sourceEvent, previous, range)
+          : null;
+      _highlightTraceCause = cause;
+      var completed = false;
+      try {
+        highlight.state = range;
+        completed = true;
+      } finally {
+        _highlightTraceCause = previousCause;
+        if (handler != null && cause != null) {
+          handler.recordHighlightTrace(
+            stage: 'highlight_set_complete',
+            eventId: sourceEvent?.traceId,
+            session: sourceEvent?.traceSession,
+            reason:
+                completed && !cause.ambiguous && cause.matchingDeliveries == 1
+                    ? 'confirmed'
+                    : 'ambiguous',
+          );
+        }
+      }
+    }
+  }
 
   void _cancelPendingSeek() {
     final cancellation = _pendingSeekCancellation;
@@ -226,6 +409,10 @@ class TtsService implements SpeechService {
     final cancellation = Completer<void>();
     _pendingSeekCancellation = cancellation;
     try {
+      if (_ref.read(sourceHighlightManagedProvider)) {
+        await _seekToSourceWord(wordIndex, cancellation);
+        return;
+      }
       var cues = _ref.read(wordCuesProvider);
       var target = seekTargetForWord(wordIndex, cues);
       if (target == null) {
@@ -253,12 +440,12 @@ class TtsService implements SpeechService {
           throw StateError('The selected word is no longer available.');
         }
       }
-      await audioHandler.seekToWordTarget(
+      final sought = await audioHandler.seekToWordTarget(
         target.position,
         chunkIndex: target.chunkIndex,
         isCancelled: () => cancellation.isCompleted,
       );
-      if (!cancellation.isCompleted) {
+      if (sought && !cancellation.isCompleted) {
         _ref.read(currentWordIndexProvider.notifier).state = clampedWordIndex;
       }
     } finally {
@@ -273,6 +460,55 @@ class TtsService implements SpeechService {
     }
   }
 
+  Future<void> _seekToSourceWord(
+      int wordIndex, Completer<void> cancellation) async {
+    final words = _ref.read(wordBoundariesProvider);
+    final chunks = _ref.read(sourceTimingChunksProvider);
+    if (words.isEmpty || chunks.isEmpty) {
+      throw StateError('Audio is still preparing.');
+    }
+    final word = words[wordIndex.clamp(0, words.length - 1).toInt()];
+    final chunkIndex = chunks.indexWhere((chunk) =>
+        word.start >= chunk.textStart &&
+        word.end <= chunk.textStart + chunk.textLength);
+    if (chunkIndex < 0) {
+      throw StateError('Precise timing unavailable for the selected word.');
+    }
+    final handler = await _ref.read(audioHandlerProvider);
+    if (cancellation.isCompleted) return;
+    if (!handler.isWordChunkAvailable(chunkIndex)) {
+      _ref.read(ttsStatusProvider.notifier).state =
+          'Buffering selected word...';
+      if (!await handler.waitForWordChunk(chunkIndex, cancellation.future)) {
+        return;
+      }
+      if (cancellation.isCompleted) return;
+    }
+    final currentChunks = _ref.read(sourceTimingChunksProvider);
+    if (chunkIndex >= currentChunks.length) {
+      throw StateError('The selected word is no longer available.');
+    }
+    final chunk = currentChunks[chunkIndex];
+    final timing = sourceTimingForWord(chunk, word);
+    if (timing == null) {
+      throw StateError('Precise timing unavailable for the selected word.');
+    }
+    final seekPosition = handler.sourceSeekPosition(timing.start, timing.end);
+    final sought = await handler.seekToWordTarget(seekPosition,
+        chunkIndex: chunkIndex, isCancelled: () => cancellation.isCompleted);
+    if (!sought || cancellation.isCompleted) return;
+    final range = TextRange(
+        start: chunk.textStart + timing.textStart,
+        end: chunk.textStart + timing.textEnd);
+    final anchor = firstWordForSourceRange(range, words);
+    if (anchor != null) {
+      _ref.read(currentWordIndexProvider.notifier).state = anchor;
+    }
+    if (!handler.usesNativeHighlightSnapshots) {
+      _setCurrentSourceHighlight(timing.hasReliableEnd ? range : null);
+    }
+  }
+
   @override
   Future<void> speak(String rawText) async {
     final text = rawText;
@@ -280,13 +516,18 @@ class TtsService implements SpeechService {
       return;
     }
     _cancelPendingSeek();
+    _positionSub?.cancel();
+    _sourcePositionSub?.cancel();
+    _disposeSourceFrameSampling();
+    _setCurrentSourceHighlight(null);
+    final requestedBackend = _ref.read(ttsConfigProvider).voice.backend;
+    _ref.read(sourceHighlightManagedProvider.notifier).state =
+        requestedBackend == TtsEngineBackend.fliteClassic ||
+            (requestedBackend == TtsEngineBackend.androidSystem &&
+                Platform.isAndroid);
+    _ref.read(sourceTimingChunksProvider.notifier).state = const [];
     _audioHandler?.invalidatePendingSource();
     final stopSignal = ++_ref.read(ttsStopSignalProvider.notifier).state;
-    _alignedChunks = const [];
-    _alignedTimings = const [];
-    _accuratelyTimedChunks = const {};
-    _allowPartialAndroidTimings = false;
-    _currentTimelineChunk = 0;
     _ref.read(wordTimingApproximateProvider.notifier).state = false;
     _ref.read(ttsStatusProvider.notifier).state = 'Preparing audio...';
     final initialHandler = await _ref.read(audioHandlerProvider);
@@ -302,6 +543,9 @@ class TtsService implements SpeechService {
     if (_ref.read(ttsStopSignalProvider) != stopSignal) return;
     notifier.hydrateVoice(voice);
     final playbackConfig = _ref.read(ttsConfigProvider);
+    _ref.read(sourceHighlightManagedProvider.notifier).state = voice.backend ==
+            TtsEngineBackend.fliteClassic ||
+        (voice.backend == TtsEngineBackend.androidSystem && Platform.isAndroid);
 
     switch (voice.backend) {
       case TtsEngineBackend.androidSystem:
@@ -343,29 +587,19 @@ class TtsService implements SpeechService {
       first =
           await _synthesizeAndroidChunk(chunks.first, firstFile, voice, config);
     } on MissingPluginException {
-      if (_ref.read(ttsStopSignalProvider) == stopSignal) {
-        await _speakWithPlatformTts(text, voice, config, stopSignal);
-      }
-      return;
+      throw StateError('Android source timing is unavailable.');
     }
     if (_ref.read(ttsStopSignalProvider) != stopSignal) return;
     final handler = await _ref.read(audioHandlerProvider);
     if (_ref.read(ttsStopSignalProvider) != stopSignal) return;
-    final totalDuration = _estimateFullDuration(
-      totalChars: text.length,
-      firstChunkChars: chunks.first.length,
-      firstDuration: first.duration,
-    );
-    _alignedChunks = chunks;
-    _alignedTimings = [first.timings];
-    _allowPartialAndroidTimings = true;
-    _attachChunkedTextTimeline(text, chunks, totalDuration, handler);
+    _attachSourceTextTimeline(text, chunks);
+    _updateSourceChunk(0, chunks.first, first.duration, first.timings);
     _ref.read(wordChunkDurationsProvider.notifier).state = [first.duration];
-    _refreshChunkedWordCues();
     handler.setPlaybackDesired(_ref.read(playbackDesiredProvider));
+    _listenSourceTimeline(handler, stopSignal);
     await handler.playFileQueue(firstFile,
         duration: first.duration,
-        totalDuration: totalDuration,
+        totalDuration: chunks.length == 1 ? first.duration : null,
         speed: config.rate);
     if (_ref.read(ttsStopSignalProvider) != stopSignal) return;
     _ref.read(ttsStatusProvider.notifier).state =
@@ -462,8 +696,7 @@ class TtsService implements SpeechService {
           ..._ref.read(wordChunkDurationsProvider),
           chunk.duration,
         ];
-        _alignedTimings = [..._alignedTimings, chunk.timings];
-        _refreshChunkedWordCues();
+        _updateSourceChunk(index, chunks[index], chunk.duration, chunk.timings);
         await handler.appendFileToQueue(file);
       } catch (error) {
         debugPrint('Android speech chunk ${index + 1} failed: $error');
@@ -747,7 +980,6 @@ class TtsService implements SpeechService {
     final chunks =
         splitFliteText(text, maxChars: _platformStartupChunkMaxChars);
     if (chunks.isEmpty) return;
-    _alignedChunks = chunks;
 
     final startupTimer = Stopwatch()..start();
     _ref.read(ttsStatusProvider.notifier).state =
@@ -767,22 +999,17 @@ class TtsService implements SpeechService {
       ),
     );
     final firstDuration = await wavDuration(firstFile);
-    final totalDuration = _estimateFullDuration(
-      totalChars: text.length,
-      firstChunkChars: chunks.first.length,
-      firstDuration: firstDuration,
-    );
     final audioHandler = await _ref.read(audioHandlerProvider);
     if (_ref.read(ttsStopSignalProvider) != stopSignal) return;
-    _attachChunkedTextTimeline(text, chunks, totalDuration, audioHandler);
+    _attachSourceTextTimeline(text, chunks);
     _ref.read(wordChunkDurationsProvider.notifier).state = [firstDuration];
-    _alignedTimings = [firstChunk.wordTimings];
-    _refreshChunkedWordCues();
+    _updateSourceChunk(0, chunks.first, firstDuration, firstChunk.wordTimings);
     audioHandler.setPlaybackDesired(_ref.read(playbackDesiredProvider));
+    _listenSourceTimeline(audioHandler, stopSignal);
     await audioHandler.playFileQueue(
       firstFile,
       duration: firstDuration,
-      totalDuration: totalDuration,
+      totalDuration: chunks.length == 1 ? firstDuration : null,
       speed: config.rate,
     );
     if (_ref.read(ttsStopSignalProvider) != stopSignal) return;
@@ -963,14 +1190,222 @@ class TtsService implements SpeechService {
         _ref.read(wordChunkDurationsProvider),
       )..add(duration);
       _ref.read(wordChunkDurationsProvider.notifier).state = durations;
-      _alignedTimings = [..._alignedTimings, audio.wordTimings];
-      _refreshChunkedWordCues();
+      _updateSourceChunk(index + 1, chunks[index], duration, audio.wordTimings);
       await audioHandler.appendFileToQueue(file);
       debugPrint(
         'JRI_TTS_BUFFERED_CHUNK=$chunkNumber/$totalChunks '
         'durationMs=${duration.inMilliseconds}',
       );
     }
+  }
+
+  void _attachSourceTextTimeline(String text, List<String> chunks) {
+    if (chunks.join() != text) {
+      throw StateError('Synthesis chunks do not match the document.');
+    }
+    final boundaries = computeWordBoundaries(text);
+    final sourceChunks = <SourceTimingChunk>[];
+    final wordCounts = <int>[];
+    final wordOffsets = <int>[];
+    var textOffset = 0;
+    var wordOffset = 0;
+    for (final chunk in chunks) {
+      sourceChunks.add(
+          SourceTimingChunk(textStart: textOffset, textLength: chunk.length));
+      final count = computeWordBoundaries(chunk).length;
+      wordOffsets.add(wordOffset);
+      wordCounts.add(count);
+      wordOffset += count;
+      textOffset += chunk.length;
+    }
+    if (wordOffset != boundaries.length) {
+      throw StateError('Synthesis chunks split a document word.');
+    }
+    _ref.read(wordBoundariesProvider.notifier).state = boundaries;
+    _ref.read(wordChunkOffsetsProvider.notifier).state = wordOffsets;
+    _ref.read(wordChunkWordCountsProvider.notifier).state = wordCounts;
+    _ref.read(wordChunkDurationsProvider.notifier).state = const [];
+    _ref.read(wordTimelineFallbackDurationProvider.notifier).state =
+        Duration.zero;
+    _ref.read(wordCuesProvider.notifier).state = const [];
+    _ref.read(sourceTimingChunksProvider.notifier).state = sourceChunks;
+    _setCurrentSourceHighlight(null);
+    _ref.read(currentWordIndexProvider.notifier).state = 0;
+    _ref.read(wordTimingApproximateProvider.notifier).state = true;
+  }
+
+  void _updateSourceChunk(int index, String text, Duration duration,
+      List<SpokenWordTiming> timings) {
+    final chunks =
+        List<SourceTimingChunk>.of(_ref.read(sourceTimingChunksProvider));
+    if (index < 0 ||
+        index >= chunks.length ||
+        chunks[index].textLength != text.length) {
+      throw StateError('Synthesis timing does not match its chunk.');
+    }
+    chunks[index] = SourceTimingChunk(
+      textStart: chunks[index].textStart,
+      textLength: chunks[index].textLength,
+      timings: validatedSourceTimings(
+          text: text, duration: duration, timings: timings),
+    );
+    _ref.read(sourceTimingChunksProvider.notifier).state = chunks;
+  }
+
+  SpokenWordTiming? _onsetOnlyAtPosition(
+      SourceTimingChunk chunk, Duration position) {
+    var low = 0;
+    var high = chunk.timings.length;
+    while (low < high) {
+      final mid = (low + high) ~/ 2;
+      if (chunk.timings[mid].start <= position) {
+        low = mid + 1;
+      } else {
+        high = mid;
+      }
+    }
+    if (low == 0) return null;
+    final timing = chunk.timings[low - 1];
+    if (timing.hasReliableEnd || position >= timing.end) return null;
+    return timing;
+  }
+
+  void _listenSourceTimeline(TtsAudioHandler handler, int generation) {
+    if (!identical(_highlightTraceHandler, handler)) {
+      _highlightTraceHandler?.highlightTraceLifecycle
+          .removeListener(_onHighlightTraceChanged);
+      _highlightTraceSubscription?.close();
+      _highlightTraceSubscription = null;
+      _highlightTraceObservedSession = null;
+      _highlightTraceHandler = handler;
+      handler.highlightTraceLifecycle.addListener(_onHighlightTraceChanged);
+    }
+    _positionSub?.cancel();
+    _sourcePositionSub?.cancel();
+    _disposeSourceFrameSampling();
+    ({int chunk, Duration start, int textStart, int textEnd})? lastOnset;
+    void update(SourcePositionSnapshot? snapshot,
+        {SourcePositionEvent? sourceEvent}) {
+      if (_disposed || _ref.read(ttsStopSignalProvider) != generation) {
+        if (sourceEvent != null) {
+          handler.recordHighlightTrace(
+            stage: 'timeline_discard',
+            eventId: sourceEvent.traceId,
+            session: sourceEvent.traceSession,
+            reason: 'disposed_or_generation_changed',
+          );
+        }
+        return;
+      }
+      if (sourceEvent != null) {
+        _sourceFrameNativePlaying = sourceEvent.nativePlaying;
+        _syncSourceFrameTicker();
+      }
+      if (!handler.isSourceReady || snapshot == null) {
+        lastOnset = null;
+        _setCurrentSourceHighlight(null, sourceEvent: sourceEvent);
+        return;
+      }
+      final position = snapshot.position;
+      final index = snapshot.index;
+      final chunks = _ref.read(sourceTimingChunksProvider);
+      final chunk = index >= 0 && index < chunks.length ? chunks[index] : null;
+      final previousRange = _ref.read(currentSourceHighlightProvider);
+      final range = chunk == null
+          ? null
+          : (handler.usesNativeHighlightSnapshots
+              ? sourceRangeAtOrBeforePosition(chunk, position)
+              : sourceRangeAtPosition(chunk, position));
+      if (range != null || !handler.usesNativeHighlightSnapshots) {
+        _setCurrentSourceHighlight(range, sourceEvent: sourceEvent);
+      }
+      var anchorRange =
+          handler.usesNativeHighlightSnapshots && range == previousRange
+              ? null
+              : range;
+      if (chunk != null && range == null) {
+        final timing = _onsetOnlyAtPosition(chunk, position);
+        if (timing == null) {
+          lastOnset = null;
+        } else {
+          final onset = (
+            chunk: index,
+            start: timing.start,
+            textStart: timing.textStart,
+            textEnd: timing.textEnd,
+          );
+          if (lastOnset != onset) {
+            // The bound locates an observed onset; it is not a word end.
+            lastOnset = onset;
+            anchorRange = TextRange(
+              start: chunk.textStart + timing.textStart,
+              end: chunk.textStart + timing.textEnd,
+            );
+          }
+        }
+      } else {
+        lastOnset = null;
+      }
+      if (anchorRange != null) {
+        final anchor = firstWordForSourceRange(
+            anchorRange, _ref.read(wordBoundariesProvider));
+        if (anchor != null) {
+          _ref.read(currentWordIndexProvider.notifier).state = anchor;
+        }
+      }
+    }
+
+    if (handler.usesNativeHighlightSnapshots &&
+        !handler.supportsSourceFrameSnapshots) {
+      _setCurrentSourceHighlight(null);
+      _sourcePositionSub = handler
+          .sourcePositionEvents()
+          .listen((event) => update(event.snapshot, sourceEvent: event));
+    } else if (handler.usesNativeHighlightSnapshots) {
+      _setCurrentSourceHighlight(null);
+      _sourceFrameHandler = handler;
+      _sourceFrameTicks = StreamController<bool>.broadcast(sync: true);
+      _sourceFrameTicker = Ticker((_) => _sourceFrameTicks?.add(false));
+      _sourcePositionSub = handler
+          .sourcePositionEvents(
+            frameTicks: _sourceFrameTicks!.stream,
+            canSample: () => _sourceFramesForeground,
+            onNativePlaybackWake: () {
+              if (_disposed || !identical(_sourceFrameHandler, handler)) return;
+              _sourceFrameNativePlaying = null;
+              _syncSourceFrameTicker();
+            },
+          )
+          .listen((event) => update(event.snapshot, sourceEvent: event));
+      _sourceFramePlayingSub = handler.playingStream().listen((_) {
+        _sourceFrameNativePlaying = null;
+        _syncSourceFrameTicker();
+      });
+      _sourceFrameStateSub =
+          handler.playbackState.listen((_) => _syncSourceFrameTicker());
+      _syncSourceFrameTicker();
+    } else {
+      void updateLegacy() => update(
+          (position: handler.position, index: handler.currentIndex ?? 0));
+      _positionSub = handler.positionStream().listen((_) => updateLegacy());
+      updateLegacy();
+    }
+  }
+
+  @visibleForTesting
+  void attachSourceTimelineForTesting({
+    required String text,
+    required List<String> chunks,
+    required List<Duration> durations,
+    required List<List<SpokenWordTiming>> timings,
+    required TtsAudioHandler handler,
+  }) {
+    _ref.read(sourceHighlightManagedProvider.notifier).state = true;
+    _attachSourceTextTimeline(text, chunks);
+    for (var i = 0; i < timings.length; i++) {
+      _updateSourceChunk(i, chunks[i], durations[i], timings[i]);
+    }
+    _listenSourceTimeline(handler, _ref.read(ttsStopSignalProvider));
   }
 
   void _attachTextTimeline(
@@ -1031,12 +1466,14 @@ class TtsService implements SpeechService {
   }
 
   void _attachTimeline(TtsAudioHandler handler, List<WordCue> cues) {
+    _sourcePositionSub?.cancel();
+    _disposeSourceFrameSampling();
     _positionSub?.cancel();
     if (cues.isEmpty) {
       return;
     }
-    _positionSub = handler.positionStream().listen((position) {
-      final index = wordIndexForPosition(position, cues);
+    _positionSub = handler.positionStream().listen((_) {
+      final index = wordIndexForPosition(handler.position, cues);
       _ref.read(currentWordIndexProvider.notifier).state = index;
     });
   }
@@ -1047,19 +1484,17 @@ class TtsService implements SpeechService {
     List<int> chunkWordCounts,
     Duration fallbackTotalDuration,
   ) {
+    _sourcePositionSub?.cancel();
+    _disposeSourceFrameSampling();
     _positionSub?.cancel();
     if (boundaries.isEmpty || chunkWordCounts.isEmpty) {
       return;
     }
-    _positionSub = handler.positionStream().listen((position) {
+    _positionSub = handler.positionStream().listen((_) {
+      final position = handler.position;
       final currentIndex = (handler.currentIndex ?? 0)
           .clamp(0, chunkWordCounts.length - 1)
           .toInt();
-      _currentTimelineChunk = currentIndex;
-      if (_alignedChunks.isNotEmpty) {
-        _ref.read(wordTimingApproximateProvider.notifier).state =
-            !_accuratelyTimedChunks.contains(currentIndex);
-      }
       var cues = _ref.read(wordCuesProvider);
       if (cues.isEmpty) {
         cues = buildChunkedWordCues(
@@ -1094,20 +1529,7 @@ class TtsService implements SpeechService {
       chunkDurations: durations,
       fallbackTotalDuration: fallbackTotalDuration,
     );
-    final aligned = _alignedChunks.isEmpty
-        ? cues
-        : alignChunkWordCues(
-            cues: cues,
-            chunks: _alignedChunks,
-            timings: _alignedTimings,
-            allowPartial: _allowPartialAndroidTimings,
-          );
-    _accuratelyTimedChunks = fullySourceTimedChunks(aligned);
-    if (_alignedChunks.isNotEmpty) {
-      _ref.read(wordTimingApproximateProvider.notifier).state =
-          !_accuratelyTimedChunks.contains(_currentTimelineChunk);
-    }
-    _ref.read(wordCuesProvider.notifier).state = aligned;
+    _ref.read(wordCuesProvider.notifier).state = cues;
   }
 }
 

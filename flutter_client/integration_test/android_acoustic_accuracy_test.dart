@@ -12,7 +12,7 @@ import 'package:just_read_it/services/tts_service.dart';
 import 'package:path_provider/path_provider.dart';
 
 // The companion tool instruments a temporary project copy to write each exact
-// native synthesis input beside its WAV. It never changes the production bridge.
+// synthesis input beside its WAV. It never changes the production project.
 // Offline forced alignment is a candidate, not adjudicated ground truth.
 const _corpus =
     '''Before sunrise the library keeper opened the heavy wooden door and listened to the rain. Across the street a baker carried warm bread toward the waiting market stall. Several neighbors stopped to ask whether the bridge would reopen before the weekend. Nobody knew the answer, but everyone agreed that the river looked unusually high.
@@ -27,6 +27,26 @@ Meanwhile a mechanic examined the old bridge with a flashlight and a measuring t
 
 By evening the market had closed and the baker returned with an empty basket. The student finished her notes and thanked the keeper for help with the maps. Outside, the river still moved quickly beneath the shadow of the bridge. A cool breeze lifted leaves from the pavement and scattered them across the square. Tomorrow would bring fresh questions, new visitors, and another chance to learn something useful.
 ''';
+
+List<Map<String, Object?>> serializeSourceTimingChunks(
+        List<SourceTimingChunk> sourceChunks) =>
+    [
+      for (final chunk in sourceChunks)
+        {
+          'textStart': chunk.textStart,
+          'textLength': chunk.textLength,
+          'timings': [
+            for (final timing in chunk.timings)
+              {
+                'textStart': timing.textStart,
+                'textEnd': timing.textEnd,
+                'startUs': timing.start.inMicroseconds,
+                'endUs': timing.end.inMicroseconds,
+                'hasReliableEnd': timing.hasReliableEnd,
+              }
+          ]
+        }
+    ];
 
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
@@ -45,19 +65,39 @@ void main() {
       final cache = await getTemporaryDirectory();
       expect(cache.path, contains('/$package/'),
           reason: 'Run only in the isolated diagnostic package via the tool.');
-      container
-          .read(ttsConfigProvider.notifier)
-          .selectVoice(const VoiceSelection(
-            id: 'android-system',
-            displayName: 'Android Default Voice',
-            backend: TtsEngineBackend.androidSystem,
-          ));
+      const backend = String.fromEnvironment('JRI_ACOUSTIC_BACKEND',
+          defaultValue: 'android');
+      const rateText =
+          String.fromEnvironment('JRI_ACOUSTIC_RATE', defaultValue: '1.0');
+      final rate = double.parse(rateText);
+      expect(backend, anyOf('android', 'flite'));
+      expect(rate, anyOf(1.0, 1.5));
+      final config = container.read(ttsConfigProvider.notifier);
+      config.selectVoice(backend == 'flite'
+          ? const VoiceSelection(
+              id: 'flite-classic',
+              displayName: 'Motorola Male (Flite)',
+              backend: TtsEngineBackend.fliteClassic,
+            )
+          : const VoiceSelection(
+              id: 'android-system',
+              displayName: 'Android Default Voice',
+              backend: TtsEngineBackend.androidSystem,
+            ));
+      config.updateRate(rate);
+      container.read(playbackDesiredProvider.notifier).state = false;
       final speech = container.read(ttsServiceProvider);
       final boundaries = computeWordBoundaries(_corpus);
       expect(boundaries.length, 380);
       await speech.speak(_corpus);
       final handler = await container.read(audioHandlerProvider);
-      await handler.pause();
+      expect(
+          container.read(ttsConfigProvider).voice.backend,
+          backend == 'flite'
+              ? TtsEngineBackend.fliteClassic
+              : TtsEngineBackend.androidSystem);
+      expect(container.read(ttsConfigProvider).rate, rate);
+      expect(handler.isPlaying, isFalse);
       final counts = container.read(wordChunkWordCountsProvider);
       expect(counts.length, greaterThan(1));
       final deadline = DateTime.now().add(const Duration(minutes: 3));
@@ -72,10 +112,22 @@ void main() {
       expect(container.read(wordChunkDurationsProvider).length, counts.length);
       final files = <int, File>{};
       for (final entry in cache.listSync().whereType<File>()) {
-        final match = RegExp(r'just_read_it_android_\d+_(\d+)\.wav$')
-            .firstMatch(entry.path);
-        if (match == null) continue;
-        final index = int.parse(match.group(1)!);
+        final name = entry.uri.pathSegments.last;
+        final androidMatch =
+            RegExp(r'^just_read_it_android_\d+_(\d+)\.wav$').firstMatch(name);
+        final startMatch =
+            RegExp(r'^just_read_it_flite_start_\d+\.wav$').firstMatch(name);
+        final queueMatch = RegExp(r'^just_read_it_flite_queue_\d+_(\d+)\.wav$')
+            .firstMatch(name);
+        int? index;
+        if (backend == 'android' && androidMatch != null) {
+          index = int.parse(androidMatch.group(1)!);
+        } else if (backend == 'flite' && startMatch != null) {
+          index = 0;
+        } else if (backend == 'flite' && queueMatch != null) {
+          index = int.parse(queueMatch.group(1)!) + 1;
+        }
+        if (index == null) continue;
         expect(files.containsKey(index), isFalse,
             reason: 'Ambiguous source WAV for chunk $index');
         files[index] = entry;
@@ -95,9 +147,25 @@ void main() {
       }
       expect(chunks.map((c) => c['text'] as String).join(), _corpus);
       final cues = container.read(wordCuesProvider);
+      final sourceManaged = container.read(sourceHighlightManagedProvider);
+      final sourceChunks = container.read(sourceTimingChunksProvider);
+      if (sourceManaged) {
+        expect(sourceChunks.length, counts.length);
+      }
       final metadata = {
         'notice':
             'Forced alignment is a candidate, not adjudicated ground truth.',
+        'backend': backend,
+        'playbackRate': rate,
+        'playbackPerformed': false,
+        'reliableEndFlagRecorded': true,
+        'measurementScope':
+            'source timeline only; no playback route or seek measurement',
+        'signedWindowMsInclusive': [-30, 50],
+        'medianAbsoluteErrorLimitMsExclusive': 20,
+        'androidSpanReference': 'first independently aligned spoken word onset',
+        'playbackAccuracy':
+            'unmeasured: no synchronized post-player audio capture',
         'corpus': _corpus,
         'chunks': chunks,
         'boundaries': [
@@ -109,6 +177,8 @@ void main() {
               'word': _corpus.substring(b.start, b.end)
             }
         ],
+        'cueRepresentation': sourceManaged ? 'source-ranges' : 'word-cues',
+        'sourceRanges': serializeSourceTimingChunks(sourceChunks),
         'cues': [
           for (final c in cues)
             {
@@ -116,6 +186,7 @@ void main() {
               'chunkIndex': c.chunkIndex,
               'localStartUs': c.localStart.inMicroseconds,
               'localEndUs': c.localEnd.inMicroseconds,
+              'hasSourceTiming': c.hasSourceTiming,
               'startUs': c.start.inMicroseconds,
               'endUs': c.end.inMicroseconds
             }

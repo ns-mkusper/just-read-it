@@ -20,8 +20,12 @@ claim that the behavior is already implemented. Linked issues track the work.
 - Measure against the audio, rather than treating the app's own timing estimates
   as ground truth. Report the reference method's uncertainty and keep playback
   responsive.
-- Do not infer or interpolate word timings for Flite. Use only timings from its
-  synthesized utterance; when a word has no timing, leave its word highlight off.
+- Do not infer or interpolate word timings for Flite. Use only starts from its
+  synthesized utterance. Highlight the last reported word whose start is at or
+  before the audio position, and hold it until the next reported start, Stop,
+  or a seek. Never invent a start for a word with no timing.
+- Read the player's position on each display frame. A late or missing sample
+  does not clear the highlight or advance it by an estimated amount.
 - If an Android voice supplies one timing marker for several words, highlight
   the entire reported range while keeping the sentence highlight. Do not split
   or re-synthesize the speech, or invent timing inside the range.
@@ -35,9 +39,9 @@ claim that the behavior is already implemented. Linked issues track the work.
 - On a Pixel 9a with Bluetooth headphones at 1.5×, Flite highlighting lagged
   behind speech. The Android default voice lagged even more. The requested
   timing target has not yet been verified on the Pixel speaker or headphones.
-- In the in-progress implementation, a stale or unavailable playback position
-  can clear the word highlight temporarily. The Flite emulator test still fails
-  when this happens; it is not a measurement of acoustic timing.
+- A stale or unavailable playback position has cleared the word highlight
+  temporarily during emulator tests. The in-progress fix must retain the last
+  highlight and pass the Flite tests without relaxing their timing checks.
 - In the in-progress implementation, managed word highlights are unavailable
   on iOS and other platforms without the native position snapshot.
 - Stop, visual contrast, automatic scrolling, and Markdown behavior are tracked
