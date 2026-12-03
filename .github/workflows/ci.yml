@@ -102,6 +102,14 @@ jobs:
         run: flutter pub get
       - name: Acoustic diagnostic tests
         run: python3 -m unittest discover -s tool -p 'test_android_acoustic_accuracy.py' -v
+      - name: iOS background handshake tests
+        run: python3 -m unittest discover -s tool -p 'test_ios_background_handshake.py' -v
+      - name: iOS native sample-state tests
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror test/ios_ci_sample_state_test.c -o /tmp/jri-ios-ci-sample-state
+          /tmp/jri-ios-ci-sample-state
+          cc -std=c11 -Wall -Wextra -Werror test/ios_ci_seek_state_test.c -o /tmp/jri-ios-ci-seek-state
+          /tmp/jri-ios-ci-seek-state
       - name: Flutter analyze
         run: flutter analyze
       - name: Flutter tests
@@ -175,13 +183,41 @@ jobs:
   android-emulator-screenshots:
     needs: changes
     if: needs.changes.outputs.android == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     defaults:
       run:
         working-directory: flutter_client
     steps:
       - uses: actions/checkout@v4
+      - name: Enable and verify KVM access
+        run: |
+          if [ ! -c /dev/kvm ]; then
+            sudo modprobe kvm_intel || sudo modprobe kvm_amd || true
+          fi
+          if ! { echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules &&
+            sudo udevadm control --reload-rules &&
+            sudo udevadm trigger --settle --name-match=kvm; }; then
+            echo '::error::Could not configure KVM permissions on this runner.'
+            exit 1
+          fi
+          if [ ! -c /dev/kvm ] || [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+            ls -l /dev/kvm || true
+            id
+            echo '::error::/dev/kvm is unavailable or not readable and writable; use a runner with KVM access.'
+            exit 1
+          fi
+          python3 - <<'PY'
+          import fcntl
+          import os
+          fd = os.open('/dev/kvm', os.O_RDWR)
+          try:
+              version = fcntl.ioctl(fd, 0xAE00, 0)  # KVM_GET_API_VERSION
+              if version != 12:
+                  raise SystemExit(f'Unexpected KVM API version: {version}')
+          finally:
+              os.close(fd)
+          PY
       - uses: subosito/flutter-action@v2
         with:
           channel: stable

@@ -36,6 +36,94 @@ JustAudioPlatform get _pluginPlatform {
   return pluginPlatform;
 }
 
+/// A native iOS CI observation. [position] is raw AVPlayer item time, not
+/// source-relative time or an acoustic measurement. Tick values bound the
+/// native read and share only the native mach_absolute_time clock domain.
+@immutable
+class IosCiPositionSample {
+  const IosCiPositionSample({
+    required this.event,
+    required this.sequence,
+    required this.position,
+    required this.index,
+    required this.beforeTicks,
+    required this.afterTicks,
+    required this.timebaseNumer,
+    required this.timebaseDenom,
+    this.callbackTicks,
+    required this.rate,
+    required this.timeControlStatus,
+  });
+
+  final String event;
+  final int sequence;
+  final Duration position;
+  final int index;
+  final int beforeTicks;
+  final int afterTicks;
+  final int timebaseNumer;
+  final int timebaseDenom;
+  final int? callbackTicks;
+  final double rate;
+
+  /// AVPlayerTimeControlStatus: 0 paused, 1 waiting, 2 playing.
+  final int timeControlStatus;
+
+  @visibleForTesting
+  static IosCiPositionSample parse(Object? value, String expectedEvent) {
+    if (value is! Map) throw StateError('Missing iOS CI sample');
+    final event = value['event'];
+    final sequence = value['sequence'];
+    final position = value['positionUs'];
+    final index = value['index'];
+    final before = value['beforeTicks'];
+    final after = value['afterTicks'];
+    final numer = value['timebaseNumer'];
+    final denom = value['timebaseDenom'];
+    final callback = value['callbackTicks'];
+    final rate = value['rate'];
+    final status = value['timeControlStatus'];
+    if (event != expectedEvent ||
+        sequence is! int ||
+        sequence < 0 ||
+        position is! int ||
+        position < 0 ||
+        index is! int ||
+        index < 0 ||
+        before is! int ||
+        before < 0 ||
+        after is! int ||
+        after < before ||
+        numer is! int ||
+        numer <= 0 ||
+        denom is! int ||
+        denom <= 0 ||
+        (expectedEvent != 'arm' &&
+            expectedEvent != 'snapshot' &&
+            (callback is! int || callback < 0 || callback > before)) ||
+        rate is! num ||
+        !rate.isFinite ||
+        status is! int ||
+        status < 0 ||
+        status > 2) {
+      throw StateError('Malformed iOS CI sample: $expectedEvent');
+    }
+    return IosCiPositionSample(
+      event: expectedEvent,
+      sequence: sequence,
+      position: Duration(microseconds: position),
+      index: index,
+      beforeTicks: before,
+      afterTicks: after,
+      timebaseNumer: numer,
+      timebaseDenom: denom,
+      callbackTicks: callback is int ? callback : null,
+      rate: rate.toDouble(),
+      timeControlStatus: status,
+    );
+  }
+}
+
 /// An object to manage playing audio from a URL, a locale file or an asset.
 ///
 /// ```
@@ -153,6 +241,17 @@ class AudioPlayer {
 
   /// Counts how many times [_setPlatformActive] is called.
   int _activationCount = 0;
+  String? _iosCiToken;
+  bool _iosCiArming = false;
+  bool _iosCiDisarming = false;
+  bool _iosCiSeeking = false;
+  int _iosCiSeekSerial = 0;
+  int? _iosCiSeekRequest;
+  int? _iosCiSeekActivation;
+  String? _iosCiSeekToken;
+  int? _iosCiActivation;
+  IosCiPositionSample? _iosCiArmSample;
+  IosCiPositionSample? _iosCiLastSnapshot;
 
   /// Creates an [AudioPlayer].
   ///
@@ -636,6 +735,221 @@ class AudioPlayer {
       return null;
     } on PlatformException {
       return null;
+    }
+  }
+
+  /// Explicit debug-only iOS CI rewind. The native result is acknowledged only
+  /// after a real target-item seek completes; it is not an extrapolated clock.
+  Future<void> iosCiSeekFirst(String token) async {
+    if (kIsWeb || (!Platform.isIOS && !_isUnitTest())) {
+      throw UnsupportedError('iOS CI only');
+    }
+    if (!RegExp(r'^[a-f0-9]{32}$').hasMatch(token) ||
+        _disposed ||
+        !_active ||
+        _nativePlatform == null ||
+        _iosCiToken != null ||
+        _iosCiArming ||
+        _iosCiDisarming ||
+        _iosCiSeeking) {
+      throw StateError('Cannot start iOS CI rewind');
+    }
+    final activation = _activationCount;
+    final request = ++_iosCiSeekSerial;
+    _iosCiSeeking = true;
+    _iosCiSeekRequest = request;
+    _iosCiSeekActivation = activation;
+    _iosCiSeekToken = token;
+    try {
+      final result = await _nativePlayingChannel.invokeMethod<Object?>(
+          'jriCiSeekFirst', {'token': token, 'requestId': request});
+      if (_disposed ||
+          !_active ||
+          _nativePlatform == null ||
+          activation != _activationCount) {
+        throw StateError('iOS CI player changed during rewind');
+      }
+      if (result is! Map ||
+          result['token'] != token ||
+          result['requestId'] != request ||
+          result['confirmed'] != true) {
+        throw StateError('iOS CI rewind was not confirmed');
+      }
+    } finally {
+      _iosCiSeeking = false;
+      _iosCiSeekRequest = null;
+      _iosCiSeekActivation = null;
+      _iosCiSeekToken = null;
+    }
+  }
+
+  /// Cancels only the matching in-flight debug CI rewind, if still active.
+  Future<bool> iosCiCancelSeekFirst(String token) async {
+    if (!_iosCiSeeking) return false;
+    if (token != _iosCiSeekToken) {
+      throw StateError('iOS CI rewind token mismatch');
+    }
+    if (_disposed ||
+        !_active ||
+        _nativePlatform == null ||
+        _iosCiSeekActivation != _activationCount) {
+      return false;
+    }
+    final request = _iosCiSeekRequest!;
+    final result = await _nativePlayingChannel.invokeMethod<Object?>(
+        'jriCiCancelSeekFirst', {'token': token, 'requestId': request});
+    if (result is! Map ||
+        result['token'] != token ||
+        result['requestId'] != request ||
+        result['cancelled'] is! bool) {
+      throw StateError('Invalid iOS CI cancellation response');
+    }
+    return result['cancelled'] as bool;
+  }
+
+  /// Arms the debug-only iOS lifecycle recorder for the current player item.
+  /// The native channel is asynchronous; the returned sample was captured when
+  /// the native arm handler ran, not when Dart issued the request.
+  Future<IosCiPositionSample> iosCiArm(String token, int index) async {
+    if (kIsWeb || (!Platform.isIOS && !_isUnitTest())) {
+      throw UnsupportedError('iOS CI only');
+    }
+    if (!RegExp(r'^[a-f0-9]{32}$').hasMatch(token) ||
+        index < 0 ||
+        _iosCiToken != null ||
+        _iosCiArming ||
+        _iosCiDisarming ||
+        _iosCiSeeking ||
+        _disposed ||
+        !_active ||
+        _nativePlatform == null) {
+      throw StateError('Cannot arm iOS CI recorder');
+    }
+    final activation = _activationCount;
+    _iosCiArming = true;
+    var nativeArmed = false;
+    try {
+      final raw = await _nativePlayingChannel
+          .invokeMethod<Object?>('jriCiArm', {'token': token, 'index': index});
+      nativeArmed = true;
+      if (_disposed || !_active || _activationCount != activation) {
+        throw StateError('iOS CI player changed during arm');
+      }
+      final sample = IosCiPositionSample.parse(raw, 'arm');
+      if (sample.index != index) throw StateError('iOS CI item changed');
+      _iosCiToken = token;
+      _iosCiActivation = activation;
+      _iosCiArmSample = sample;
+      _iosCiLastSnapshot = sample;
+      return sample;
+    } catch (_) {
+      if (nativeArmed &&
+          !_disposed &&
+          _active &&
+          _activationCount == activation) {
+        try {
+          await _nativePlayingChannel
+              .invokeMethod<Object?>('jriCiDisarm', {'token': token});
+        } catch (_) {
+          // Preserve the arm failure; native disposal also removes observers.
+        }
+      }
+      rethrow;
+    } finally {
+      _iosCiArming = false;
+    }
+  }
+
+  void _checkIosCiToken(String token) {
+    if (_disposed ||
+        !_active ||
+        _nativePlatform == null ||
+        token != _iosCiToken ||
+        _iosCiActivation != _activationCount ||
+        _iosCiArmSample == null) {
+      throw StateError('iOS CI recorder is not current');
+    }
+  }
+
+  /// Reads the player when the native method handler executes.
+  Future<IosCiPositionSample> iosCiSnapshot(String token) async {
+    _checkIosCiToken(token);
+    final arm = _iosCiArmSample!;
+    final raw = await _nativePlayingChannel
+        .invokeMethod<Object?>('jriCiSnapshot', {'token': token});
+    _checkIosCiToken(token);
+    if (!identical(arm, _iosCiArmSample)) {
+      throw StateError('iOS CI recorder changed during snapshot');
+    }
+    final sample = IosCiPositionSample.parse(raw, 'snapshot');
+    final previous = _iosCiLastSnapshot!;
+    if (sample.index != arm.index ||
+        sample.sequence <= previous.sequence ||
+        sample.beforeTicks < previous.afterTicks ||
+        sample.timebaseNumer != arm.timebaseNumer ||
+        sample.timebaseDenom != arm.timebaseDenom) {
+      throw StateError('Stale or mismatched iOS CI sample');
+    }
+    _iosCiLastSnapshot = sample;
+    return sample;
+  }
+
+  /// Returns samples captured in native scene notifications, not at Dart callbacks.
+  Future<List<IosCiPositionSample>> iosCiLifecycle(String token) async {
+    _checkIosCiToken(token);
+    final arm = _iosCiArmSample!;
+    final raw = await _nativePlayingChannel
+        .invokeMethod<Object?>('jriCiLifecycle', {'token': token});
+    _checkIosCiToken(token);
+    if (!identical(arm, _iosCiArmSample)) {
+      throw StateError('iOS CI recorder changed during lifecycle read');
+    }
+    if (raw is! Map ||
+        raw['token'] != token ||
+        raw['events'] is! List ||
+        (raw['events'] as List).length != 3) {
+      throw StateError('Incomplete iOS CI lifecycle');
+    }
+    final events = raw['events'] as List;
+    final result = <IosCiPositionSample>[];
+    var previous = _iosCiArmSample!;
+    for (var i = 0; i < 3; i++) {
+      final sample = IosCiPositionSample.parse(
+          events[i], const ['background', 'foreground', 'active'][i]);
+      if (sample.index != previous.index ||
+          sample.sequence <= previous.sequence ||
+          sample.callbackTicks! < previous.afterTicks ||
+          sample.beforeTicks < previous.afterTicks ||
+          sample.timebaseNumer != previous.timebaseNumer ||
+          sample.timebaseDenom != previous.timebaseDenom) {
+        throw StateError('Out-of-order or mismatched iOS CI lifecycle');
+      }
+      result.add(sample);
+      previous = sample;
+    }
+    return List.unmodifiable(result);
+  }
+
+  Future<void> iosCiDisarm(String token) async {
+    if (token != _iosCiToken || _iosCiArmSample == null) {
+      throw StateError('iOS CI recorder is not armed');
+    }
+    final nativeCurrent = !_disposed &&
+        _active &&
+        _nativePlatform != null &&
+        _iosCiActivation == _activationCount;
+    _iosCiDisarming = true;
+    _iosCiToken = null;
+    _iosCiActivation = null;
+    _iosCiArmSample = null;
+    _iosCiLastSnapshot = null;
+    try {
+      if (nativeCurrent) {
+        await _nativePlayingChannel
+            .invokeMethod<Object?>('jriCiDisarm', {'token': token});
+      }
+    } finally {
+      _iosCiDisarming = false;
     }
   }
 
