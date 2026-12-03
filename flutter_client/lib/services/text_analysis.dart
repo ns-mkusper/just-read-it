@@ -345,42 +345,56 @@ class WordSeekTarget {
 }
 
 List<TextWordBoundary> computeWordBoundaries(String text) {
-  final matches = RegExp(r'\S+').allMatches(text);
-  if (matches.isEmpty) {
-    return const [];
+  final length = text.length;
+  var offset = 0;
+  while (offset < length && _isTokenWhitespace(text.codeUnitAt(offset))) {
+    offset++;
   }
+  if (offset == length) return const [];
+
   final boundaries = <TextWordBoundary>[];
-  var index = 0;
-  for (final match in matches) {
-    final speechRange = _speechTokenRange(text, match.start, match.end);
-    if (speechRange == null) continue;
-    boundaries.add(
-      TextWordBoundary(
-        index: index++,
-        start: speechRange.start,
-        end: speechRange.end,
-      ),
-    );
+  while (offset < length) {
+    var start = offset;
+    while (offset < length && !_isTokenWhitespace(text.codeUnitAt(offset))) {
+      offset++;
+    }
+    var end = offset;
+    // All recognized speech characters are single UTF-16 code units. Scanning
+    // only the token edges preserves internal punctuation without allocating a
+    // substring or decoding every rune.
+    while (start < end && !_isSpeechRune(text.codeUnitAt(start))) {
+      start++;
+    }
+    if (start < end) {
+      while (!_isSpeechRune(text.codeUnitAt(end - 1))) {
+        end--;
+      }
+      boundaries.add(
+        TextWordBoundary(index: boundaries.length, start: start, end: end),
+      );
+    }
+    while (offset < length && _isTokenWhitespace(text.codeUnitAt(offset))) {
+      offset++;
+    }
   }
   return boundaries;
 }
 
-({int start, int end})? _speechTokenRange(String text, int start, int end) {
-  int? speechStart;
-  int? speechEnd;
-  var offset = start;
-  for (final rune in text.substring(start, end).runes) {
-    final width = rune > 0xffff ? 2 : 1;
-    if (_isSpeechRune(rune)) {
-      speechStart ??= offset;
-      speechEnd = offset + width;
-    }
-    offset += width;
+// ECMAScript whitespace, matching the previous RegExp(r'\S+') tokenizer.
+bool _isTokenWhitespace(int codeUnit) {
+  if (codeUnit <= 0x20) {
+    return codeUnit == 0x20 || (codeUnit >= 0x09 && codeUnit <= 0x0d);
   }
-
-  return speechStart != null && speechEnd != null
-      ? (start: speechStart, end: speechEnd)
-      : null;
+  if (codeUnit < 0x00a0) return false;
+  return codeUnit == 0x00a0 ||
+      codeUnit == 0x1680 ||
+      (codeUnit >= 0x2000 && codeUnit <= 0x200a) ||
+      codeUnit == 0x2028 ||
+      codeUnit == 0x2029 ||
+      codeUnit == 0x202f ||
+      codeUnit == 0x205f ||
+      codeUnit == 0x3000 ||
+      codeUnit == 0xfeff;
 }
 
 bool _isSpeechRune(int rune) {

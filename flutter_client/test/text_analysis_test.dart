@@ -1,3 +1,5 @@
+import 'dart:math';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:just_read_it/services/android_tts_timing.dart';
@@ -28,6 +30,50 @@ void main() {
 
     expect(words, const ['Bold', 'italic', 'plain']);
   });
+  test('boundary scanner matches the original UTF-16 and whitespace rules', () {
+    final interior = StringBuffer();
+    final isolated = StringBuffer();
+    for (var unit = 0; unit <= 0xffff; unit++) {
+      interior
+        ..write('a')
+        ..writeCharCode(unit)
+        ..write('b ');
+      isolated
+        ..writeCharCode(unit)
+        ..write(' ');
+    }
+    for (final text in [interior.toString(), isolated.toString()]) {
+      expect(_boundarySpans(text), _legacyBoundarySpans(text));
+    }
+
+    final random = Random(317);
+    final fragments = [
+      'abc',
+      'ÀéøƔ',
+      '*',
+      '—',
+      '😀',
+      '𐐀',
+      '\u0301',
+      '\u0085',
+      '\u180e',
+      '\u00a0',
+      '\u2028',
+      '\ufeff',
+      '\r\n',
+      String.fromCharCode(0xd800),
+      String.fromCharCode(0xdc00),
+    ];
+    for (var sample = 0; sample < 100; sample++) {
+      final text = List.generate(
+        100,
+        (_) => fragments[random.nextInt(fragments.length)],
+      ).join();
+      expect(_boundarySpans(text), _legacyBoundarySpans(text),
+          reason: 'Mixed Unicode sample $sample');
+    }
+  });
+
   test('wordIndexForPosition uses cue windows with binary-search boundaries',
       () {
     final cues = buildWordCues(4, const Duration(seconds: 4));
@@ -669,4 +715,37 @@ void main() {
     expect(target!.chunkIndex, 1);
     expect(target.position, const Duration(seconds: 6));
   });
+}
+
+List<({int index, int start, int end})> _boundarySpans(String text) => [
+      for (final word in computeWordBoundaries(text))
+        (index: word.index, start: word.start, end: word.end),
+    ];
+
+final _legacyTokenPattern = RegExp(r'\S+');
+
+List<({int index, int start, int end})> _legacyBoundarySpans(String text) {
+  final result = <({int index, int start, int end})>[];
+  for (final token in _legacyTokenPattern.allMatches(text)) {
+    var offset = token.start;
+    int? start;
+    int? end;
+    for (final rune in text.substring(token.start, token.end).runes) {
+      final width = rune > 0xffff ? 2 : 1;
+      if ((rune >= 0x30 && rune <= 0x39) ||
+          (rune >= 0x41 && rune <= 0x5a) ||
+          (rune >= 0x61 && rune <= 0x7a) ||
+          (rune >= 0xc0 && rune <= 0xd6) ||
+          (rune >= 0xd8 && rune <= 0xf6) ||
+          (rune >= 0xf8 && rune <= 0x2af)) {
+        start ??= offset;
+        end = offset + width;
+      }
+      offset += width;
+    }
+    if (start != null && end != null) {
+      result.add((index: result.length, start: start, end: end));
+    }
+  }
+  return result;
 }
