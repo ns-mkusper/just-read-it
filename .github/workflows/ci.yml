@@ -182,6 +182,18 @@ jobs:
         working-directory: flutter_client
     steps:
       - uses: actions/checkout@v4
+      - name: Enable and verify KVM access
+        run: |
+          if ! { echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules &&
+            sudo udevadm control --reload-rules &&
+            sudo udevadm trigger --name-match=kvm; }; then
+            echo '::error::Could not configure KVM permissions on this runner.'
+            exit 1
+          fi
+          if [ ! -c /dev/kvm ] || [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+            echo '::error::/dev/kvm is unavailable or not readable and writable; use a runner with KVM access.'
+            exit 1
+          fi
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
