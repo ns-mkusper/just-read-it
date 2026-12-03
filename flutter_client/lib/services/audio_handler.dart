@@ -126,6 +126,11 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
   int _consecutiveStops = 0;
   Future<void> _sourceSetup = Future<void>.value();
   Future<void> _positionOperations = Future<void>.value();
+  Future<void> _speedOperations = Future<void>.value();
+  double _desiredSpeed = 1.0;
+  int _speedRevision = 0;
+  // A user change after invalidation supersedes a captured startup speed.
+  bool _speedOverridePending = false;
 
   Future<T> _queuePosition<T>(Future<T> Function() action) {
     final next = _positionOperations.then((_) => action());
@@ -141,6 +146,7 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
   void invalidatePendingSource() {
     _sourceGeneration++;
     _sourceInvalidated = true;
+    _speedOverridePending = false;
     setPlaybackDesired(false, notify: false);
   }
 
@@ -228,6 +234,7 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
           _player.processingState == ProcessingState.completed &&
           _player.currentIndex != null) {
         await _player.seek(Duration.zero, index: playlist.children.length - 1);
+        if (!await _synchronizePlaybackSpeed(generation)) return;
         if (_playbackDesired &&
             generation == _sourceGeneration &&
             identical(_activePlaylist, playlist)) {
@@ -250,6 +257,9 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
     File? playbackExportFile,
   }) async {
     final generation = ++_sourceGeneration;
+    if (!_speedOverridePending) {
+      _desiredSpeed = speed.clamp(0.5, 3.0).toDouble();
+    }
     _sourceInvalidated = true;
     final setup = _sourceSetup.then((_) async {
       await _positionOperations;
@@ -267,11 +277,13 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
 
       await _player.stop();
       if (generation != _sourceGeneration) return;
-      await _player.setSpeed(speed.clamp(0.5, 3.0));
+      await _applyDesiredSpeed(generation: generation);
       if (generation != _sourceGeneration) return;
       await _player.setAudioSource(source);
       if (generation != _sourceGeneration) return;
+      if (!await _synchronizePlaybackSpeed(generation)) return;
       _sourceInvalidated = false;
+      _speedOverridePending = false;
       if (_playbackDesired) unawaited(_player.play());
     });
     _sourceSetup = setup.catchError((Object _) {});
@@ -344,10 +356,31 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
   Stream<bool> playingStream() => _player.playingStream;
   bool get isPlaying => _player.playing;
 
-  Future<void> setPlaybackSpeed(double speed) async {
-    final clamped = speed.clamp(0.5, 3.0).toDouble();
-    await _player.setSpeed(clamped);
-    playbackState.add(playbackState.value.copyWith(speed: clamped));
+  Future<void> _applyDesiredSpeed({int? generation}) {
+    final next = _speedOperations.then((_) async {
+      if (generation != null && generation != _sourceGeneration) return;
+      await _player.setSpeed(_desiredSpeed);
+      playbackState.add(playbackState.value.copyWith(speed: _player.speed));
+    });
+    _speedOperations = next.catchError((Object _) {});
+    return next;
+  }
+
+  Future<bool> _synchronizePlaybackSpeed(int generation) async {
+    // A speed change can arrive while loading or while an update is in flight.
+    do {
+      final revision = _speedRevision;
+      await _applyDesiredSpeed(generation: generation);
+      if (generation != _sourceGeneration) return false;
+      if (revision == _speedRevision) return true;
+    } while (true);
+  }
+
+  Future<void> setPlaybackSpeed(double speed) {
+    _desiredSpeed = speed.clamp(0.5, 3.0).toDouble();
+    _speedRevision++;
+    if (_sourceInvalidated) _speedOverridePending = true;
+    return _applyDesiredSpeed();
   }
 
   Future<void> togglePlayPause() async {
@@ -365,10 +398,12 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
     await _queuePosition(() async {
       resetStopSequence();
       if (!_playbackDesired || _sourceInvalidated) return;
+      final generation = _sourceGeneration;
       if (_player.processingState == ProcessingState.completed) {
         await _player.seek(Duration.zero);
       }
-      if (_playbackDesired) {
+      if (!await _synchronizePlaybackSpeed(generation)) return;
+      if (_playbackDesired && !_sourceInvalidated) {
         unawaited(_player.play().catchError((Object error) {
           debugPrint('Playback start failed: $error');
         }));
@@ -414,6 +449,7 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
     resetStopSequence();
     _sourceGeneration++;
     _sourceInvalidated = true;
+    _speedOverridePending = false;
     _playbackDesired = false;
     await _queuePosition(() async {
       final seekIndex = _activePlaylist == null ? null : 0;

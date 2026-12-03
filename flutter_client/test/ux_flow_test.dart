@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
@@ -137,6 +138,9 @@ void main() {
     _setSurface(tester, const Size(390, 844));
     for (final theme in [ThemeData.light(), ThemeData.dark()]) {
       final container = ProviderContainer(overrides: [
+        ttsPreferencesRepositoryProvider.overrideWithValue(
+          TtsPreferencesRepository(directory: tempDir),
+        ),
         ttsServiceProvider.overrideWithValue(speech),
         audioHandlerProvider.overrideWithValue(Future.value(
           TtsAudioHandler(player: _FakeAudioPlayerController()),
@@ -147,19 +151,24 @@ void main() {
         container: container,
         child: MaterialApp(
           theme: theme,
-          home: const PlayerScreen(text: 'Bright word. Next sentence.'),
+          home: const RepaintBoundary(
+            key: Key('test.player.capture'),
+            child: PlayerScreen(text: 'Bright word. Next sentence.'),
+          ),
         ),
       ));
       await tester.pump();
-      final richText = tester.widget<RichText>(
+      final paragraph = tester.renderObject<RenderParagraph>(
         find.byKey(const Key('player.highlight.rich_text')),
       );
-      final spans = (richText.text as TextSpan).children!.cast<TextSpan>();
-      final active = spans.singleWhere((span) => span.text == 'Bright');
-      final sentence = spans.singleWhere((span) => span.text == 'word');
-      final wordBackground = active.style!.backgroundColor!;
-      final sentenceBackground = sentence.style!.backgroundColor!;
-      final textColor = active.style!.color!;
+      final layer = paragraph.parent! as HighlightRenderBox;
+      final wordBackground = layer.colors.primary;
+      final sentenceBackground = layer.colors.primaryContainer;
+      final textColor = layer.colors.onPrimary;
+      expect(layer.word.textInside('Bright word. Next sentence.'), 'Bright');
+      expect(layer.sentence.textInside('Bright word. Next sentence.'),
+          'Bright word.');
+      _expectHighlightPaint(layer, paragraph);
       double contrast(Color first, Color second) {
         final a = first.computeLuminance();
         final b = second.computeLuminance();
@@ -169,6 +178,45 @@ void main() {
       expect(contrast(wordBackground, sentenceBackground),
           greaterThanOrEqualTo(3));
       expect(contrast(textColor, wordBackground), greaterThanOrEqualTo(4.5));
+      final capture = tester.renderObject<RenderRepaintBoundary>(
+        find.byKey(const Key('test.player.capture')),
+      );
+      final image = await tester.runAsync(() => capture.toImage(pixelRatio: 1));
+      final data = await tester.runAsync(
+          () => image!.toByteData(format: ui.ImageByteFormat.rawRgba));
+      expect(data, isNotNull);
+      int countColor(TextSelection selection, Color color) {
+        var count = 0;
+        for (final box in paragraph.getBoxesForSelection(selection)) {
+          final topLeft = capture.globalToLocal(paragraph.localToGlobal(
+            box.toRect().topLeft,
+          ));
+          final bottomRight = capture.globalToLocal(paragraph.localToGlobal(
+            box.toRect().bottomRight,
+          ));
+          for (var y = topLeft.dy.ceil(); y < bottomRight.dy.floor(); y++) {
+            for (var x = topLeft.dx.ceil(); x < bottomRight.dx.floor(); x++) {
+              final i = (y * image!.width + x) * 4;
+              final argb = (data!.getUint8(i + 3) << 24) |
+                  (data.getUint8(i) << 16) |
+                  (data.getUint8(i + 1) << 8) |
+                  data.getUint8(i + 2);
+              if (argb == color.toARGB32()) count++;
+            }
+          }
+        }
+        return count;
+      }
+
+      const sentenceWord = TextSelection(baseOffset: 7, extentOffset: 11);
+      const sentenceSpace = TextSelection(baseOffset: 6, extentOffset: 7);
+      // The test Ahem font fills each glyph box, so the word's background is
+      // verified by the paint recording above, rather than by glyph pixels.
+      expect(countColor(layer.word, textColor), greaterThan(0));
+      expect(countColor(sentenceSpace, sentenceBackground), greaterThan(0));
+      expect(countColor(sentenceWord, layer.colors.onPrimaryContainer),
+          greaterThan(0));
+      image!.dispose();
     }
   });
 
@@ -181,6 +229,9 @@ void main() {
             .join(' ');
     final boundaries = computeWordBoundaries(text);
     final container = ProviderContainer(overrides: [
+      ttsPreferencesRepositoryProvider.overrideWithValue(
+        TtsPreferencesRepository(directory: tempDir),
+      ),
       ttsServiceProvider.overrideWithValue(speech),
       audioHandlerProvider.overrideWithValue(Future.value(
         TtsAudioHandler(player: _FakeAudioPlayerController()),
@@ -189,7 +240,12 @@ void main() {
     addTearDown(container.dispose);
     await tester.pumpWidget(UncontrolledProviderScope(
       container: container,
-      child: MaterialApp(home: PlayerScreen(text: text)),
+      child: MaterialApp(
+        home: RepaintBoundary(
+          key: const Key('test.follow.capture'),
+          child: PlayerScreen(text: text),
+        ),
+      ),
     ));
     await tester.pump();
     final area = find.byKey(const Key('player.highlight.text'));
@@ -225,6 +281,25 @@ void main() {
 
     await checkWordVisible(boundaries.length - 1);
     expect(controller.offset, greaterThan(0));
+    final paragraph = tester.renderObject<RenderParagraph>(
+      find.byKey(const Key('player.highlight.rich_text')),
+    );
+    final layer = paragraph.parent! as HighlightRenderBox;
+    final box = paragraph.getBoxesForSelection(layer.word).first.toRect();
+    final capture = tester.renderObject<RenderRepaintBoundary>(
+      find.byKey(const Key('test.follow.capture')),
+    );
+    final point = capture.globalToLocal(paragraph.localToGlobal(box.center));
+    final image = await tester.runAsync(() => capture.toImage(pixelRatio: 1));
+    final data = await tester
+        .runAsync(() => image!.toByteData(format: ui.ImageByteFormat.rawRgba));
+    final offset = (point.dy.floor() * image!.width + point.dx.floor()) * 4;
+    final pixel = (data!.getUint8(offset + 3) << 24) |
+        (data.getUint8(offset) << 16) |
+        (data.getUint8(offset + 1) << 8) |
+        data.getUint8(offset + 2);
+    expect(pixel, layer.colors.onPrimary.toARGB32());
+    image.dispose();
     await checkWordVisible(0);
     expect(controller.offset, lessThan(10));
   });
@@ -267,6 +342,61 @@ void main() {
     );
   });
 
+  testWidgets('word updates preserve paragraph layout and UTF-16 tap mapping',
+      (tester) async {
+    _setSurface(tester, const Size(390, 844));
+    const text = '😀 Alpha café! Then zebra.';
+    final boundaries = computeWordBoundaries(text);
+    final container = ProviderContainer(overrides: [
+      ttsServiceProvider.overrideWithValue(speech),
+      audioHandlerProvider.overrideWithValue(Future.value(
+        TtsAudioHandler(player: _FakeAudioPlayerController()),
+      )),
+    ]);
+    addTearDown(container.dispose);
+    final semantics = tester.ensureSemantics();
+    await tester.pumpWidget(UncontrolledProviderScope(
+      container: container,
+      child: const MaterialApp(home: PlayerScreen(text: text)),
+    ));
+    await tester.pump();
+
+    final finder = find.byKey(const Key('player.highlight.rich_text'));
+    final paragraph = tester.renderObject<RenderParagraph>(finder);
+    final initialSpan = tester.widget<RichText>(finder).text;
+    expect(initialSpan.toPlainText(), text);
+    expect(tester.getSemantics(finder).label, text);
+    final targetIndex = boundaries.indexWhere(
+        (boundary) => text.substring(boundary.start, boundary.end) == 'café');
+    final target = boundaries[targetIndex];
+    final selection =
+        TextSelection(baseOffset: target.start, extentOffset: target.end);
+    final before = paragraph
+        .getBoxesForSelection(selection)
+        .map((box) => box.toRect())
+        .toList();
+    container.read(currentWordIndexProvider.notifier).state = targetIndex;
+    await tester.pump();
+    expect(tester.renderObject<RenderParagraph>(finder), same(paragraph));
+    expect(tester.widget<RichText>(finder).text, same(initialSpan));
+    expect(
+        paragraph
+            .getBoxesForSelection(selection)
+            .map((box) => box.toRect())
+            .toList(),
+        before);
+    final layer = paragraph.parent! as HighlightRenderBox;
+    expect(layer.word.textInside(text), 'café');
+    _expectHighlightPaint(layer, paragraph);
+    await tester.tapAt(paragraph.localToGlobal(
+      Offset(before.last.right - 0.5, before.last.center.dy),
+    ));
+    await tester.pump();
+    expect(speech.lastSeekWordIndex, targetIndex);
+    expect(tester.getSemantics(finder).label, text);
+    semantics.dispose();
+  });
+
   testWidgets('sentence background follows active word across wrapped text',
       (tester) async {
     _setSurface(tester, const Size(260, 844));
@@ -291,36 +421,13 @@ void main() {
         find.byKey(const Key('player.highlight.rich_text')),
       );
       expect(richText.text.toPlainText(), text);
-      final colors = Theme.of(tester.element(
+      final paragraph = tester.renderObject<RenderParagraph>(
         find.byKey(const Key('player.highlight.rich_text')),
-      )).colorScheme;
-      final spans = (richText.text as TextSpan).children!.cast<TextSpan>();
-      expect(
-        spans
-            .where((span) =>
-                span.style?.backgroundColor == colors.primaryContainer ||
-                span.style?.backgroundColor == colors.primary)
-            .map((span) => span.text)
-            .join(),
-        sentence,
       );
-      expect(
-        spans
-            .where((span) =>
-                span.style?.backgroundColor == colors.primary &&
-                span.style?.color == colors.onPrimary)
-            .map((span) => span.text)
-            .join(),
-        word,
-      );
-      expect(
-        spans
-            .where((span) =>
-                span.style?.backgroundColor == colors.primaryContainer &&
-                span.text != word)
-            .every((span) => span.style?.color == colors.onPrimaryContainer),
-        isTrue,
-      );
+      final layer = paragraph.parent! as HighlightRenderBox;
+      expect(layer.sentence.textInside(text), sentence);
+      expect(layer.word.textInside(text), word);
+      _expectHighlightPaint(layer, paragraph);
     }
 
     expectHighlight('First sentence!', 'First');
@@ -743,6 +850,42 @@ void main() {
 
     expect(repository.importedDocument?.sourcePath, isNull);
   });
+}
+
+void _expectHighlightPaint(
+    HighlightRenderBox layer, RenderParagraph paragraph) {
+  for (final box in paragraph.getBoxesForSelection(layer.sentence)) {
+    expect(
+        layer,
+        paints
+          ..something((method, args) =>
+              method == #drawPath &&
+              (args[0] as Path).contains(box.toRect().center) &&
+              (args[1] as Paint).color.toARGB32() ==
+                  layer.colors.primaryContainer.toARGB32()));
+  }
+  for (final box in paragraph.getBoxesForSelection(layer.word)) {
+    expect(
+        layer,
+        paints
+          ..something((method, args) =>
+              method == #drawPath &&
+              (args[0] as Path).contains(box.toRect().center) &&
+              (args[1] as Paint).color.toARGB32() ==
+                  layer.colors.primary.toARGB32()));
+  }
+  for (final color in [
+    layer.colors.onPrimaryContainer,
+    layer.colors.onPrimary
+  ]) {
+    expect(
+        layer,
+        paints
+          ..something((method, args) =>
+              method == #saveLayer &&
+              (args[1] as Paint).colorFilter ==
+                  ColorFilter.mode(color, BlendMode.srcIn)));
+  }
 }
 
 Future<void> _selectDropdownValue(

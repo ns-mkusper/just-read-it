@@ -35,7 +35,7 @@ void main() {
             lessThan(const Duration(milliseconds: 100)));
       }
 
-      for (final speed in [1.0, 2.0]) {
+      for (final speed in [1.0, 1.5, 2.0]) {
         await handler.setPlaybackSpeed(speed);
         await speech.seekToWord(0);
         final observed = <int>[];

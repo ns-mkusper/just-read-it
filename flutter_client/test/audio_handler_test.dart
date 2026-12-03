@@ -9,6 +9,217 @@ import 'package:just_read_it/services/text_analysis.dart';
 import 'package:just_read_it/services/tts_service.dart';
 
 void main() {
+  test('a rate changed during synthesis overrides the captured startup rate',
+      () async {
+    final player = _FakeAudioPlayerController();
+    final handler = TtsAudioHandler(player: player);
+    handler.invalidatePendingSource();
+    await handler.setPlaybackSpeed(1.5);
+    handler.setPlaybackDesired(true);
+
+    await handler.playFileQueue(File('/tmp/startup.wav'),
+        duration: const Duration(seconds: 1),
+        totalDuration: const Duration(seconds: 1),
+        speed: 1.0);
+    expect(player.playSpeeds, [1.5]);
+    expect(handler.playbackState.value.speed, 1.5);
+    await handler.stopForUser();
+    await handler.play();
+    expect(player.playSpeeds, [1.5, 1.5]);
+  });
+
+  test('a rate changed while setup is blocked wins before autoplay', () async {
+    final player = _FakeAudioPlayerController();
+    final handler = TtsAudioHandler(player: player);
+    player.stopGate = Completer<void>();
+    final start = handler.playFileQueue(File('/tmp/blocked.wav'),
+        duration: const Duration(seconds: 1),
+        totalDuration: const Duration(seconds: 1),
+        speed: 1.0);
+    await player.stopStarted.future;
+    await handler.setPlaybackSpeed(1.5);
+    player.stopGate!.complete();
+    await start;
+    expect(player.playSpeeds, [1.5]);
+    expect(player.speed, 1.5);
+  });
+
+  test('rapid rate changes are serialized and latest wins before play',
+      () async {
+    final player = _FakeAudioPlayerController();
+    final handler = TtsAudioHandler(player: player);
+    player.sourceGate = Completer<void>();
+    final start = handler.playFileQueue(File('/tmp/rapid.wav'),
+        duration: const Duration(seconds: 1),
+        totalDuration: const Duration(seconds: 1));
+    await player.sourceStarted.future;
+    player.speedGate = Completer<void>();
+    final first = handler.setPlaybackSpeed(1.25);
+    await player.speedStarted.future;
+    final second = handler.setPlaybackSpeed(1.5);
+    final third = handler.setPlaybackSpeed(2.0);
+    player.sourceGate!.complete();
+    await Future<void>.delayed(Duration.zero);
+    expect(player.playCalls, 0);
+    player.speedGate!.complete();
+    await Future.wait([first, second, third, start]);
+    expect(player.playSpeeds, [2.0]);
+    expect(player.speed, 2.0);
+    expect(handler.playbackState.value.speed, 2.0);
+  });
+
+  test('stop during loading retains the changed rate for later play', () async {
+    final player = _FakeAudioPlayerController();
+    final handler = TtsAudioHandler(player: player);
+    player.sourceGate = Completer<void>();
+    final start = handler.playFileQueue(File('/tmp/paused.wav'),
+        duration: const Duration(seconds: 1),
+        totalDuration: const Duration(seconds: 1));
+    await player.sourceStarted.future;
+    await handler.setPlaybackSpeed(1.5);
+    await handler.stopForUser();
+    player.sourceGate!.complete();
+    await start;
+    expect(player.playCalls, 0);
+    await handler.play();
+    expect(player.playSpeeds, [1.5]);
+  });
+
+  test('resuming waits for an in-flight user rate change', () async {
+    final player = _FakeAudioPlayerController();
+    final handler = TtsAudioHandler(player: player);
+    await handler.playFileQueue(File('/tmp/resume.wav'),
+        duration: const Duration(seconds: 1),
+        totalDuration: const Duration(seconds: 1));
+    await handler.stopForUser();
+    player.speedGate = Completer<void>();
+    final speed = handler.setPlaybackSpeed(1.5);
+    await player.speedStarted.future;
+    final play = handler.play();
+    await Future<void>.delayed(Duration.zero);
+    expect(player.playSpeeds, [1.0]);
+    player.speedGate!.complete();
+    await Future.wait([speed, play]);
+    expect(player.playSpeeds, [1.0, 1.5]);
+  });
+
+  test('replacement inherits a newer rate, but not stale setup work', () async {
+    final player = _FakeAudioPlayerController();
+    final handler = TtsAudioHandler(player: player);
+    player.sourceGate = Completer<void>();
+    final old = handler.playFileQueue(File('/tmp/old.wav'),
+        duration: const Duration(seconds: 1),
+        totalDuration: const Duration(seconds: 1));
+    await player.sourceStarted.future;
+    await handler.setPlaybackSpeed(1.5);
+    final replacement = handler.playFileQueue(File('/tmp/replacement.wav'),
+        duration: const Duration(seconds: 1),
+        totalDuration: const Duration(seconds: 1),
+        speed: 1.0);
+    player.sourceGate!.complete();
+    await Future.wait([old, replacement]);
+    expect(player.playSpeeds, [1.5]);
+    expect(handler.mediaItem.value!.id,
+        File('/tmp/replacement.wav').uri.toString());
+  });
+
+  test('an in-flight old rate cannot override a new session', () async {
+    final player = _FakeAudioPlayerController();
+    final handler = TtsAudioHandler(player: player);
+    await handler.playFileQueue(File('/tmp/old-session.wav'),
+        duration: const Duration(seconds: 1),
+        totalDuration: const Duration(seconds: 1));
+    player.speedGate = Completer<void>();
+    final oldSpeed = handler.setPlaybackSpeed(1.5);
+    await player.speedStarted.future;
+    handler.invalidatePendingSource();
+    handler.setPlaybackDesired(true);
+    final replacement = handler.playFileQueue(File('/tmp/new-session.wav'),
+        duration: const Duration(seconds: 1),
+        totalDuration: const Duration(seconds: 1),
+        speed: 0.75);
+    await Future<void>.delayed(Duration.zero);
+    expect(player.playSpeeds, [1.0]);
+    player.speedGate!.complete();
+    await Future.wait([oldSpeed, replacement]);
+    expect(player.playSpeeds, [1.0, 0.75]);
+    expect(player.speed, 0.75);
+  });
+
+  test('hard stop invalidates a blocked setup and its rate override', () async {
+    final player = _FakeAudioPlayerController();
+    final handler = TtsAudioHandler(player: player);
+    player.sourceGate = Completer<void>();
+    final old = handler.playFileQueue(File('/tmp/stopped.wav'),
+        duration: const Duration(seconds: 1),
+        totalDuration: const Duration(seconds: 1));
+    await player.sourceStarted.future;
+    await handler.setPlaybackSpeed(1.5);
+    await handler.hardStop();
+    player.sourceGate!.complete();
+    await old;
+    expect(player.playCalls, 0);
+    handler.setPlaybackDesired(true);
+    await handler.playFileQueue(File('/tmp/new.wav'),
+        duration: const Duration(seconds: 1),
+        totalDuration: const Duration(seconds: 1),
+        speed: 0.75);
+    expect(player.playSpeeds, [0.75]);
+  });
+
+  test('failed setup retains a newer rate for retry, not a new session',
+      () async {
+    final player = _FakeAudioPlayerController();
+    final handler = TtsAudioHandler(player: player);
+    player.sourceGate = Completer<void>();
+    final start = handler.playFileQueue(File('/tmp/failure.wav'),
+        duration: const Duration(seconds: 1),
+        totalDuration: const Duration(seconds: 1));
+    final failure = expectLater(start, throwsStateError);
+    await player.sourceStarted.future;
+    await handler.setPlaybackSpeed(1.5);
+    player.sourceGate!.completeError(StateError('Source failed'));
+    await failure;
+    expect(player.playCalls, 0);
+    await handler.playFileQueue(File('/tmp/retry.wav'),
+        duration: const Duration(seconds: 1),
+        totalDuration: const Duration(seconds: 1),
+        speed: 1.0);
+    expect(player.playSpeeds, [1.5]);
+    handler.invalidatePendingSource();
+    handler.setPlaybackDesired(true);
+    await handler.playFileQueue(File('/tmp/new-session.wav'),
+        duration: const Duration(seconds: 1),
+        totalDuration: const Duration(seconds: 1),
+        speed: 0.75);
+    expect(player.playSpeeds, [1.5, 0.75]);
+  });
+
+  test('a failed native speed update does not poison later updates', () async {
+    final player = _FakeAudioPlayerController();
+    final handler = TtsAudioHandler(player: player);
+    player.failNextSpeed = true;
+    await expectLater(handler.setPlaybackSpeed(1.25), throwsStateError);
+    await handler.setPlaybackSpeed(1.5);
+    expect(player.speed, 1.5);
+    expect(handler.playbackState.value.speed, 1.5);
+  });
+
+  test('normal source and live rates are applied and clamped', () async {
+    final player = _FakeAudioPlayerController();
+    final handler = TtsAudioHandler(player: player);
+    await handler.playFileQueue(File('/tmp/normal.wav'),
+        duration: const Duration(seconds: 1),
+        totalDuration: const Duration(seconds: 1),
+        speed: 1.25);
+    expect(player.playSpeeds, [1.25]);
+    await handler.setPlaybackSpeed(4.0);
+    expect(player.speed, 3.0);
+    expect(handler.playbackState.value.speed, 3.0);
+    await handler.setPlaybackSpeed(0.1);
+    expect(player.speed, 0.5);
+  });
+
   test('seekToWordTarget seeks to queued chunk index', () async {
     final player = _FakeAudioPlayerController();
     final handler = TtsAudioHandler(player: player);
@@ -519,14 +730,20 @@ void main() {
 
 class _FakeAudioPlayerController implements AudioPlayerController {
   final seekCalls = <_SeekCall>[];
+  final playSpeeds = <double>[];
 
   var pauseCalls = 0;
   var failSeek = false;
+  var failNextSpeed = false;
   var ignoreSeek = false;
   var stopCalls = 0;
   var playCalls = 0;
   Completer<void>? sourceGate;
   Completer<void> sourceStarted = Completer<void>();
+  Completer<void>? stopGate;
+  Completer<void> stopStarted = Completer<void>();
+  Completer<void>? speedGate;
+  Completer<void> speedStarted = Completer<void>();
   Completer<void>? seekGate;
   Completer<void> seekStarted = Completer<void>();
   var playingValue = false;
@@ -569,6 +786,7 @@ class _FakeAudioPlayerController implements AudioPlayerController {
   @override
   Future<void> play() async {
     playCalls += 1;
+    playSpeeds.add(speedValue);
     playingValue = true;
     positionValue = const Duration(seconds: 1);
   }
@@ -582,11 +800,27 @@ class _FakeAudioPlayerController implements AudioPlayerController {
   @override
   Future<void> stop() async {
     stopCalls += 1;
+    final gate = stopGate;
+    if (gate != null) {
+      if (!stopStarted.isCompleted) stopStarted.complete();
+      await gate.future;
+      stopGate = null;
+    }
     processingStateValue = ProcessingState.idle;
   }
 
   @override
   Future<void> setSpeed(double speed) async {
+    if (failNextSpeed) {
+      failNextSpeed = false;
+      throw StateError('Native speed update failed');
+    }
+    final gate = speedGate;
+    if (gate != null) {
+      if (!speedStarted.isCompleted) speedStarted.complete();
+      await gate.future;
+      speedGate = null;
+    }
     speedValue = speed;
   }
 
@@ -595,8 +829,11 @@ class _FakeAudioPlayerController implements AudioPlayerController {
     if (!sourceStarted.isCompleted) sourceStarted.complete();
     final gate = sourceGate;
     if (gate != null) {
-      await gate.future;
-      sourceGate = null;
+      try {
+        await gate.future;
+      } finally {
+        sourceGate = null;
+      }
     }
   }
 

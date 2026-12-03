@@ -170,51 +170,70 @@ void _expectCurrentWord(WidgetTester tester, String word) {
 }
 
 void _expectSentenceBackground(WidgetTester tester, String sentence) {
-  final finder = find.byKey(const Key('player.highlight.rich_text'));
-  final richText = tester.widget<RichText>(finder);
-  final colors = Theme.of(tester.element(finder)).colorScheme;
-  final spans = (richText.text as TextSpan).children!.cast<TextSpan>();
-  expect(
-    spans
-        .where((span) =>
-            span.style?.backgroundColor == colors.primaryContainer ||
-            span.style?.backgroundColor == colors.primary)
-        .map((span) => span.text)
-        .join(),
-    sentence,
+  final paragraph = tester.renderObject<RenderParagraph>(
+    find.byKey(const Key('player.highlight.rich_text')),
   );
+  final text = tester
+      .widget<RichText>(
+        find.byKey(const Key('player.highlight.rich_text')),
+      )
+      .text
+      .toPlainText();
+  final layer = paragraph.parent! as HighlightRenderBox;
+  expect(layer.sentence.textInside(text), sentence);
+  final boxes = paragraph.getBoxesForSelection(layer.sentence);
+  expect(boxes, isNotEmpty);
+  for (final box in boxes) {
+    expect(
+        layer,
+        paints
+          ..something((method, args) =>
+              method == #drawPath &&
+              (args[0] as Path).contains(box.toRect().center) &&
+              (args[1] as Paint).color.toARGB32() ==
+                  layer.colors.primaryContainer.toARGB32()));
+  }
+  expect(
+      layer,
+      paints
+        ..something((method, args) =>
+            method == #saveLayer &&
+            (args[1] as Paint).colorFilter ==
+                ColorFilter.mode(
+                    layer.colors.onPrimaryContainer, BlendMode.srcIn)));
 }
 
 void _expectHighlightedWord(WidgetTester tester, String word) {
-  final richText = tester.widget<RichText>(
+  final paragraph = tester.renderObject<RenderParagraph>(
     find.byKey(const Key('player.highlight.rich_text')),
   );
-  final activeWords = <String>[];
-  final colors = Theme.of(tester.element(
-    find.byKey(const Key('player.highlight.rich_text')),
-  )).colorScheme;
-  _collectHighlightedWords(richText.text, activeWords, colors);
-  expect(activeWords, [word]);
-}
-
-void _collectHighlightedWords(
-  InlineSpan span,
-  List<String> activeWords,
-  ColorScheme colors,
-) {
-  if (span is TextSpan) {
-    if (span.style?.backgroundColor == colors.primary &&
-        span.style?.color == colors.onPrimary &&
-        span.text != null) {
-      activeWords.add(span.text!);
-    }
-    final children = span.children;
-    if (children != null) {
-      for (final child in children) {
-        _collectHighlightedWords(child, activeWords, colors);
-      }
-    }
+  final text = tester
+      .widget<RichText>(
+        find.byKey(const Key('player.highlight.rich_text')),
+      )
+      .text
+      .toPlainText();
+  final layer = paragraph.parent! as HighlightRenderBox;
+  expect(layer.word.textInside(text), word);
+  final boxes = paragraph.getBoxesForSelection(layer.word);
+  expect(boxes, isNotEmpty);
+  for (final box in boxes) {
+    expect(
+        layer,
+        paints
+          ..something((method, args) =>
+              method == #drawPath &&
+              (args[0] as Path).contains(box.toRect().center) &&
+              (args[1] as Paint).color.toARGB32() ==
+                  layer.colors.primary.toARGB32()));
   }
+  expect(
+      layer,
+      paints
+        ..something((method, args) =>
+            method == #saveLayer &&
+            (args[1] as Paint).colorFilter ==
+                ColorFilter.mode(layer.colors.onPrimary, BlendMode.srcIn)));
 }
 
 Future<void> _pumpUntilFound(

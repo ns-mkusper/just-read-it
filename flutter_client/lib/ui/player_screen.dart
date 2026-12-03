@@ -33,6 +33,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
   var _transportIntent = 0;
   TtsAudioHandler? _audioHandler;
   var _revealPosition = 0;
+  String? _fallbackBoundaryText;
+  List<TextWordBoundary>? _fallbackBoundaries;
 
   @override
   void initState() {
@@ -271,8 +273,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
     );
     final approximateTiming = ref.watch(wordTimingApproximateProvider);
     final boundaries = ref.watch(wordBoundariesProvider);
+    if (boundaries.isEmpty && _fallbackBoundaryText != widget.text) {
+      _fallbackBoundaryText = widget.text;
+      _fallbackBoundaries = computeWordBoundaries(widget.text);
+    }
     final effectiveBoundaries =
-        boundaries.isEmpty ? computeWordBoundaries(widget.text) : boundaries;
+        boundaries.isEmpty ? _fallbackBoundaries! : boundaries;
     final status = ref.watch(ttsStatusProvider);
     final totalWords = effectiveBoundaries.length;
     final activeWordIndex =
@@ -402,10 +408,36 @@ class _HighlightedText extends StatefulWidget {
 class _HighlightedTextState extends State<_HighlightedText> {
   final _scrollController = ScrollController();
   static final _sentenceEnding = RegExp(r'''[.!?…]+["'’”\)\]\}]*(?=\s|$)''');
+  List<int> _sentenceEnds = const [];
+  TextSpan? _baseSpan;
+
+  @override
+  void initState() {
+    super.initState();
+    _indexSentences();
+  }
+
+  void _indexSentences() {
+    _sentenceEnds = _sentenceEnding
+        .allMatches(widget.text)
+        .map((match) => match.end)
+        .toList(growable: false);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _baseSpan = null;
+  }
 
   @override
   void didUpdateWidget(covariant _HighlightedText oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.text != widget.text) _indexSentences();
+    if (oldWidget.text != widget.text ||
+        !identical(oldWidget.boundaries, widget.boundaries)) {
+      _baseSpan = null;
+    }
     if (oldWidget.revealPosition != widget.revealPosition ||
         oldWidget.activeIndex != widget.activeIndex) {
       WidgetsBinding.instance.addPostFrameCallback((_) => _revealActiveWord());
@@ -503,16 +535,19 @@ class _HighlightedTextState extends State<_HighlightedText> {
       );
     }
     final active = widget.boundaries[widget.activeIndex];
-    var sentenceStart = 0;
-    var sentenceEnd = widget.text.length;
-    for (final ending in _sentenceEnding.allMatches(widget.text)) {
-      if (ending.end <= active.start) {
-        sentenceStart = ending.end;
+    var low = 0;
+    var high = _sentenceEnds.length;
+    while (low < high) {
+      final mid = low + ((high - low) >> 1);
+      if (_sentenceEnds[mid] <= active.start) {
+        low = mid + 1;
       } else {
-        sentenceEnd = ending.end;
-        break;
+        high = mid;
       }
     }
+    var sentenceStart = low == 0 ? 0 : _sentenceEnds[low - 1];
+    var sentenceEnd =
+        low == _sentenceEnds.length ? widget.text.length : _sentenceEnds[low];
     while (sentenceStart < active.start &&
         widget.text[sentenceStart].trim().isEmpty) {
       sentenceStart++;
@@ -522,40 +557,30 @@ class _HighlightedTextState extends State<_HighlightedText> {
       sentenceEnd--;
     }
 
-    final spans = <TextSpan>[];
     final colors = Theme.of(context).colorScheme;
-    void addRange(int start, int end,
-        {bool word = false, bool active = false}) {
-      for (final split in [sentenceStart, sentenceEnd, end]) {
-        final partEnd = split.clamp(start, end);
-        if (partEnd == start) continue;
-        final inSentence = start >= sentenceStart && start < sentenceEnd;
+    if (_baseSpan == null) {
+      final spans = <TextSpan>[];
+      final wordStyle = TextStyle(color: colors.primary);
+      var cursor = 0;
+      for (final boundary in widget.boundaries) {
+        if (cursor < boundary.start) {
+          spans.add(
+              TextSpan(text: widget.text.substring(cursor, boundary.start)));
+        }
         spans.add(TextSpan(
-          text: widget.text.substring(start, partEnd),
-          style: TextStyle(
-            backgroundColor: active
-                ? colors.primary
-                : (inSentence ? colors.primaryContainer : null),
-            color: active
-                ? colors.onPrimary
-                : (inSentence
-                    ? colors.onPrimaryContainer
-                    : (word ? colors.primary : null)),
-            fontWeight: active ? FontWeight.bold : null,
-          ),
+          text: widget.text.substring(boundary.start, boundary.end),
+          style: wordStyle,
         ));
-        start = partEnd;
+        cursor = boundary.end;
       }
+      if (cursor < widget.text.length) {
+        spans.add(TextSpan(text: widget.text.substring(cursor)));
+      }
+      _baseSpan = TextSpan(
+        style: Theme.of(context).textTheme.bodyLarge,
+        children: spans,
+      );
     }
-
-    var cursor = 0;
-    for (final boundary in widget.boundaries) {
-      addRange(cursor, boundary.start);
-      addRange(boundary.start, boundary.end,
-          word: true, active: boundary.index == widget.activeIndex);
-      cursor = boundary.end;
-    }
-    addRange(cursor, widget.text.length);
     return SingleChildScrollView(
       controller: _scrollController,
       child: MouseRegion(
@@ -563,15 +588,144 @@ class _HighlightedTextState extends State<_HighlightedText> {
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
           onTapUp: _handleTapUp,
-          child: RichText(
-            key: const Key('player.highlight.rich_text'),
-            text: TextSpan(
-              style: Theme.of(context).textTheme.bodyLarge,
-              children: spans,
+          child: _HighlightLayer(
+            sentence: TextSelection(
+                baseOffset: sentenceStart, extentOffset: sentenceEnd),
+            word: TextSelection(
+                baseOffset: active.start, extentOffset: active.end),
+            colors: colors,
+            child: RichText(
+              key: const Key('player.highlight.rich_text'),
+              text: _baseSpan!,
             ),
           ),
         ),
       ),
     );
   }
+}
+
+class _HighlightLayer extends SingleChildRenderObjectWidget {
+  const _HighlightLayer({
+    required this.sentence,
+    required this.word,
+    required this.colors,
+    required super.child,
+  });
+
+  final TextSelection sentence;
+  final TextSelection word;
+  final ColorScheme colors;
+
+  @override
+  HighlightRenderBox createRenderObject(BuildContext context) =>
+      HighlightRenderBox(sentence: sentence, word: word, colors: colors);
+
+  @override
+  void updateRenderObject(
+      BuildContext context, HighlightRenderBox renderObject) {
+    renderObject
+      ..sentence = sentence
+      ..word = word
+      ..colors = colors;
+  }
+}
+
+@visibleForTesting
+class HighlightRenderBox extends RenderProxyBox {
+  HighlightRenderBox({
+    required TextSelection sentence,
+    required TextSelection word,
+    required ColorScheme colors,
+  })  : _sentence = sentence,
+        _word = word,
+        _colors = colors;
+
+  TextSelection _sentence;
+  TextSelection _word;
+  ColorScheme _colors;
+  _HighlightShape? _sentenceShape;
+
+  TextSelection get sentence => _sentence;
+  TextSelection get word => _word;
+  ColorScheme get colors => _colors;
+
+  set sentence(TextSelection value) {
+    if (_sentence == value) return;
+    _sentence = value;
+    _sentenceShape = null;
+    markNeedsPaint();
+  }
+
+  set word(TextSelection value) {
+    if (_word == value) return;
+    _word = value;
+    markNeedsPaint();
+  }
+
+  set colors(ColorScheme value) {
+    if (_colors == value) return;
+    _colors = value;
+    markNeedsPaint();
+  }
+
+  @override
+  void performLayout() {
+    super.performLayout();
+    _sentenceShape = null;
+  }
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    final paragraph = child;
+    if (paragraph is! RenderParagraph) {
+      super.paint(context, offset);
+      return;
+    }
+    final sentenceShape = _sentenceShape ??=
+        _HighlightShape(paragraph.getBoxesForSelection(_sentence));
+    final wordShape = _HighlightShape(paragraph.getBoxesForSelection(_word));
+    final canvas = context.canvas;
+    void paintBackground(_HighlightShape shape, Color color) {
+      canvas.save();
+      canvas.translate(offset.dx, offset.dy);
+      canvas.drawPath(shape.path, Paint()..color = color);
+      canvas.restore();
+    }
+
+    // Keep the paragraph's layout and semantics unchanged; repaint the same
+    // paragraph through selection clips to apply contrasting foreground colors.
+    paintBackground(sentenceShape, _colors.primaryContainer);
+    paintBackground(wordShape, _colors.primary);
+    context.paintChild(paragraph, offset);
+
+    void paintForeground(_HighlightShape shape, Color color) {
+      if (shape.bounds == null) return;
+      canvas.save();
+      canvas.translate(offset.dx, offset.dy);
+      canvas.clipPath(shape.path);
+      canvas.saveLayer(shape.bounds!,
+          Paint()..colorFilter = ColorFilter.mode(color, BlendMode.srcIn));
+      canvas.translate(-offset.dx, -offset.dy);
+      context.paintChild(paragraph, offset);
+      canvas.restore();
+      canvas.restore();
+    }
+
+    paintForeground(sentenceShape, _colors.onPrimaryContainer);
+    paintForeground(wordShape, _colors.onPrimary);
+  }
+}
+
+class _HighlightShape {
+  _HighlightShape(List<TextBox> boxes) {
+    for (final box in boxes) {
+      final rect = box.toRect();
+      path.addRect(rect);
+      bounds = bounds == null ? rect : bounds!.expandToInclude(rect);
+    }
+  }
+
+  final path = Path();
+  Rect? bounds;
 }

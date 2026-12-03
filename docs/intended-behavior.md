@@ -15,6 +15,9 @@ claim that the behavior is already implemented. Linked issues track the work.
 - Target at least 99% of word highlights and word seeks within 120 ms of the
   corresponding spoken word. Measure against the audio, rather than treating
   the app's own timing estimates as ground truth. Keep playback responsive.
+- Do not use a highlight-timing or speed heuristic unless it is proven to work
+  for every utterance of the voice and can be reused for other voices. Otherwise,
+  use another method rather than estimated word positions.
 - Track synchronization and word seeking in [issue #12](https://github.com/ns-mkusper/just-read-it/issues/12).
 
 ## Stop
