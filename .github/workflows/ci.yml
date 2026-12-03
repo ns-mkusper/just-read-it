@@ -189,7 +189,7 @@ jobs:
           fi
           if ! { echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules &&
             sudo udevadm control --reload-rules &&
-            sudo udevadm trigger --name-match=kvm; }; then
+            sudo udevadm trigger --settle --name-match=kvm; }; then
             echo '::error::Could not configure KVM permissions on this runner.'
             exit 1
           fi
@@ -199,6 +199,17 @@ jobs:
             echo '::error::/dev/kvm is unavailable or not readable and writable; use a runner with KVM access.'
             exit 1
           fi
+          python3 - <<'PY'
+          import fcntl
+          import os
+          fd = os.open('/dev/kvm', os.O_RDWR)
+          try:
+              version = fcntl.ioctl(fd, 0xAE00, 0)  # KVM_GET_API_VERSION
+              if version != 12:
+                  raise SystemExit(f'Unexpected KVM API version: {version}')
+          finally:
+              os.close(fd)
+          PY
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
