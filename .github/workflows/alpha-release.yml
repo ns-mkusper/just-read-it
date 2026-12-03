@@ -22,7 +22,16 @@ jobs:
   android-alpha-release:
     name: Build and publish Android alpha
     runs-on: ubuntu-latest
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    # A merge containing [skip alpha] must not publish a public prerelease.
+    # Missing workflow-run commit metadata also fails closed.
+    if: >-
+      ${{ github.event_name == 'workflow_dispatch' ||
+          (github.event.workflow_run.event == 'push' &&
+           github.event.workflow_run.conclusion == 'success' &&
+           github.event.workflow_run.head_sha != '' &&
+           github.event.workflow_run.head_sha == github.event.workflow_run.head_commit.id &&
+           github.event.workflow_run.head_commit.message != '' &&
+           !contains(github.event.workflow_run.head_commit.message, '[skip alpha]')) }}
     steps:
       - name: Checkout release commit
         uses: actions/checkout@v4

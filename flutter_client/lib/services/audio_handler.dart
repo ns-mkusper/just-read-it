@@ -154,15 +154,48 @@ abstract class NativePlaybackSignalProvider {
   Stream<void> get nativePlaybackChanges;
 }
 
+/// Explicit CI-only capability; it is not used by highlight sampling.
+abstract class IosCiPositionProvider {
+  Future<void> iosCiSeekFirst(String token);
+  Future<bool> iosCiCancelSeekFirst(String token);
+  Future<IosCiPositionSample> iosCiArm(String token, int index);
+  Future<IosCiPositionSample> iosCiSnapshot(String token);
+  Future<List<IosCiPositionSample>> iosCiLifecycle(String token);
+  Future<void> iosCiDisarm(String token);
+}
+
 class JustAudioPlayerController
     implements
         AudioPlayerController,
         NativePositionSnapshotProvider,
-        NativePlaybackSignalProvider {
+        NativePlaybackSignalProvider,
+        IosCiPositionProvider {
   JustAudioPlayerController([AudioPlayer? player])
       : _player = player ?? AudioPlayer();
 
   final AudioPlayer _player;
+
+  @override
+  Future<void> iosCiSeekFirst(String token) => _player.iosCiSeekFirst(token);
+
+  @override
+  Future<bool> iosCiCancelSeekFirst(String token) =>
+      _player.iosCiCancelSeekFirst(token);
+
+  @override
+  Future<IosCiPositionSample> iosCiArm(String token, int index) =>
+      _player.iosCiArm(token, index);
+
+  @override
+  Future<IosCiPositionSample> iosCiSnapshot(String token) =>
+      _player.iosCiSnapshot(token);
+
+  @override
+  Future<List<IosCiPositionSample>> iosCiLifecycle(String token) =>
+      _player.iosCiLifecycle(token);
+
+  @override
+  Future<void> iosCiDisarm(String token) => _player.iosCiDisarm(token);
 
   @override
   Future<NativePositionSnapshot?> nativePositionSnapshot() =>
@@ -246,6 +279,9 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
   }
 
   final AudioPlayerController _player;
+  String? _iosCiToken;
+  int? _iosCiGeneration;
+  int _iosCiEpoch = 0;
   final bool usesNativeHighlightSnapshots;
   final bool _sourceSeekUsesMillisecondPrecision;
   final Duration Function() _monotonicNow;
@@ -621,6 +657,7 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
     var cancelled = false;
     var inFlight = false;
     var refreshPending = false;
+    var frameRefreshPending = false;
     var slotBlocked = false;
     var epoch = 0;
     late Future<void> Function() sample;
@@ -774,7 +811,16 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
               : (!(canSample?.call() ?? true) ? 'background' : 'invalidated'),
         );
       }
-      if (!cancelled && refreshPending) {
+      final refreshFrame = !cancelled &&
+          frameRefreshPending &&
+          !_sourceInvalidated &&
+          !_highlightStopped &&
+          (canSample?.call() ?? true) &&
+          _player.playing &&
+          nativePlaying != false &&
+          _player.processingState == ProcessingState.ready;
+      frameRefreshPending = false;
+      if (!cancelled && (refreshPending || refreshFrame)) {
         refreshPending = false;
         unawaited(sample());
       }
@@ -785,6 +831,7 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
       onListen: () {
         invalidations = _snapshotInvalidations.stream.listen((clearHighlight) {
           epoch++;
+          frameRefreshPending = false;
           if (!cancelled) {
             nativePlaying = null;
             unavailable = true;
@@ -806,6 +853,7 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
         frameSubscription = frameTicks?.listen((force) {
           if (!(canSample?.call() ?? true)) return;
           if (force) {
+            frameRefreshPending = false;
             retryTimer?.cancel();
             retryTimer = null;
             epoch++;
@@ -817,7 +865,11 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
               _player.processingState == ProcessingState.ready) {
             retryTimer?.cancel();
             retryTimer = null;
-            unawaited(sample());
+            if (inFlight) {
+              frameRefreshPending = true;
+            } else {
+              unawaited(sample());
+            }
           }
         });
         final provider = _player;
@@ -863,6 +915,8 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
   Stream<bool> get playbackIntentChanges => _playbackIntentChanges.stream;
   bool _playbackDesired = true;
   int _sourceGeneration = 0;
+  // Playback events invalidate snapshots but are not necessarily new commands.
+  int _positionIntentRevision = 0;
   bool _sourceInvalidated = false;
   bool _highlightStopped = false;
   int _consecutiveStops = 0;
@@ -874,7 +928,9 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
   // A user change after invalidation supersedes a captured startup speed.
   bool _speedOverridePending = false;
 
-  Future<T> _queuePosition<T>(Future<T> Function() action) {
+  Future<T> _queuePosition<T>(Future<T> Function() action,
+      {bool changesPositionIntent = true}) {
+    if (changesPositionIntent) _positionIntentRevision++;
     _pendingPositionOperations++;
     final next = _positionOperations.then((_) async {
       try {
@@ -890,6 +946,7 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
   }
 
   Future<void> _directPositionOperation(Future<void> Function() action) async {
+    _positionIntentRevision++;
     _pendingPositionOperations++;
     _invalidateNativeSnapshot();
     try {
@@ -924,7 +981,10 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
 
   void setPlaybackDesired(bool desired, {bool notify = true}) {
     final changed = _playbackDesired != desired;
-    if (changed) _invalidateNativeSnapshot();
+    if (changed) {
+      _positionIntentRevision++;
+      _invalidateNativeSnapshot();
+    }
     _playbackDesired = desired;
     if (changed && notify) _playbackIntentChanges.add(desired);
     if (!desired && _player.playing) {
@@ -1003,6 +1063,7 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
     await playlist.add(AudioSource.uri(file.uri));
     if (generation != _sourceGeneration) return;
     debugPrint('JRI_PLAYLIST_CHUNK_APPENDED count=${playlist.children.length}');
+    // A buffer-gap seek runs in this queue, after an in-flight CI rewind.
     await _queuePosition(() async {
       if (_playbackDesired &&
           generation == _sourceGeneration &&
@@ -1020,7 +1081,7 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
           );
         }
       }
-    });
+    }, changesPositionIntent: false);
     _queueChanges.add(null);
   }
 
@@ -1128,6 +1189,140 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
     }
     debugPrint('JRI_PLAYBACK_WAV_PATH=${file.path}');
     debugPrint('JRI_PLAYBACK_WAV_READY');
+  }
+
+  /// Explicit debug-only CI rewind; ordinary seek operations are unchanged.
+  Future<bool> seekIosCiFirstItem(String token,
+      {bool Function()? isCancelled}) {
+    final provider = _player;
+    if (provider is! IosCiPositionProvider) {
+      throw UnsupportedError('iOS CI rewind is unavailable');
+    }
+    _highlightStopped = false;
+    _invalidateNativeSnapshot(clearHighlight: true);
+    final generation = _sourceGeneration;
+    final speedRevision = _speedRevision;
+    final speedPending = _pendingSpeedOperations != 0;
+    final intent = ++_positionIntentRevision;
+    return _queuePosition(() async {
+      if (_sourceInvalidated ||
+          generation != _sourceGeneration ||
+          intent != _positionIntentRevision ||
+          speedPending ||
+          speedRevision != _speedRevision ||
+          _pendingSpeedOperations != 0 ||
+          _player.playing ||
+          _player.processingState != ProcessingState.ready ||
+          (isCancelled?.call() ?? false)) {
+        return false;
+      }
+      var playbackChanged = false;
+      final playing = _player.playingStream.listen((value) {
+        if (value) playbackChanged = true;
+      }, onError: (Object _, StackTrace __) {
+        playbackChanged = true;
+      });
+      try {
+        await (provider as IosCiPositionProvider).iosCiSeekFirst(token);
+      } finally {
+        await playing.cancel();
+      }
+      return !_sourceInvalidated &&
+          generation == _sourceGeneration &&
+          intent == _positionIntentRevision &&
+          speedRevision == _speedRevision &&
+          _pendingSpeedOperations == 0 &&
+          !_player.playing &&
+          !playbackChanged &&
+          !(isCancelled?.call() ?? false);
+    }, changesPositionIntent: false);
+  }
+
+  /// Cancels the matching in-flight CI rewind without waiting on the seek queue.
+  Future<bool> cancelIosCiFirstItem(String token) {
+    final provider = _player;
+    if (provider is! IosCiPositionProvider) {
+      throw UnsupportedError('iOS CI rewind is unavailable');
+    }
+    _positionIntentRevision++;
+    return (provider as IosCiPositionProvider).iosCiCancelSeekFirst(token);
+  }
+
+  /// Arms the iOS debug CI recorder for this source and current native item.
+  Future<IosCiPositionSample> armIosCiPositionRecorder(String token) async {
+    final provider = _player;
+    final index = provider.currentIndex;
+    if (provider is! IosCiPositionProvider ||
+        _iosCiToken != null ||
+        _sourceInvalidated ||
+        _pendingPositionOperations != 0 ||
+        _pendingSpeedOperations != 0 ||
+        index == null ||
+        provider.processingState != ProcessingState.ready) {
+      throw StateError('iOS CI source is not ready to arm');
+    }
+    final generation = _sourceGeneration;
+    final revision = _snapshotRevision;
+    final sample =
+        await (provider as IosCiPositionProvider).iosCiArm(token, index);
+    if (_sourceInvalidated ||
+        generation != _sourceGeneration ||
+        revision != _snapshotRevision ||
+        _pendingPositionOperations != 0 ||
+        _pendingSpeedOperations != 0) {
+      await (provider as IosCiPositionProvider).iosCiDisarm(token);
+      throw StateError('iOS CI source changed during arm');
+    }
+    _iosCiToken = token;
+    _iosCiGeneration = generation;
+    _iosCiEpoch++;
+    return sample;
+  }
+
+  IosCiPositionProvider _currentIosCiProvider(String token) {
+    final provider = _player;
+    if (provider is! IosCiPositionProvider ||
+        token != _iosCiToken ||
+        _sourceInvalidated ||
+        _iosCiGeneration != _sourceGeneration ||
+        _pendingPositionOperations != 0 ||
+        _pendingSpeedOperations != 0) {
+      throw StateError('iOS CI source is not current');
+    }
+    return provider as IosCiPositionProvider;
+  }
+
+  Future<IosCiPositionSample> readIosCiPosition(String token) async {
+    final epoch = _iosCiEpoch;
+    final revision = _snapshotRevision;
+    final result = await _currentIosCiProvider(token).iosCiSnapshot(token);
+    _currentIosCiProvider(token);
+    if (epoch != _iosCiEpoch || revision != _snapshotRevision) {
+      throw StateError('iOS CI recorder or player state changed');
+    }
+    return result;
+  }
+
+  Future<List<IosCiPositionSample>> readIosCiLifecycle(String token) async {
+    final epoch = _iosCiEpoch;
+    final revision = _snapshotRevision;
+    final result = await _currentIosCiProvider(token).iosCiLifecycle(token);
+    _currentIosCiProvider(token);
+    if (epoch != _iosCiEpoch || revision != _snapshotRevision) {
+      throw StateError('iOS CI recorder or player state changed');
+    }
+    return result;
+  }
+
+  Future<void> disarmIosCiPositionRecorder(String token) async {
+    final provider = _player;
+    if (provider is! IosCiPositionProvider || token != _iosCiToken) {
+      throw StateError('iOS CI recorder is not armed');
+    }
+    _iosCiToken = null;
+    _iosCiGeneration = null;
+    _iosCiEpoch++;
+    await (provider as IosCiPositionProvider).iosCiDisarm(token);
   }
 
   Stream<Duration> positionStream() => _player.positionStream;

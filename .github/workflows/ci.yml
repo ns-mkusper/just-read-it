@@ -102,6 +102,14 @@ jobs:
         run: flutter pub get
       - name: Acoustic diagnostic tests
         run: python3 -m unittest discover -s tool -p 'test_android_acoustic_accuracy.py' -v
+      - name: iOS background handshake tests
+        run: python3 -m unittest discover -s tool -p 'test_ios_background_handshake.py' -v
+      - name: iOS native sample-state tests
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror test/ios_ci_sample_state_test.c -o /tmp/jri-ios-ci-sample-state
+          /tmp/jri-ios-ci-sample-state
+          cc -std=c11 -Wall -Wextra -Werror test/ios_ci_seek_state_test.c -o /tmp/jri-ios-ci-seek-state
+          /tmp/jri-ios-ci-seek-state
       - name: Flutter analyze
         run: flutter analyze
       - name: Flutter tests

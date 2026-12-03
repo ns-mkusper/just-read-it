@@ -1797,6 +1797,284 @@ void main() {
     await tester.pump();
   });
 
+  testWidgets('frames during a native read coalesce into one fresh read',
+      (tester) async {
+    final pending = Completer<SourcePositionSnapshot?>();
+    final player = _FakeAudioPlayerController()
+      ..playingValue = true
+      ..snapshotValue = (position: const Duration(milliseconds: 500), index: 0)
+      ..snapshotQueue.add(pending);
+    var now = Duration.zero;
+    final handler = TtsAudioHandler(player: player, monotonicNow: () => now)
+      ..enableHighlightTrace();
+    final ticks = StreamController<bool>.broadcast(sync: true);
+    final events = <SourcePositionEvent>[];
+    final subscription = handler
+        .sourcePositionEvents(frameTicks: ticks.stream)
+        .listen(events.add);
+    await tester.pump();
+    expect(player.snapshotCalls, 1);
+    for (var i = 0; i < 5; i++) {
+      ticks.add(false);
+    }
+    await tester.pump();
+    expect(player.snapshotCalls, 1,
+        reason: 'Frames must not start overlapping source-lane reads');
+    now = const Duration(milliseconds: 3);
+    pending.complete((position: const Duration(milliseconds: 100), index: 0));
+    await tester.pump();
+    expect(player.snapshotCalls, 2,
+        reason: 'One fresh read starts without waiting for another frame');
+    expect(events.map((event) => event.snapshot?.position), [
+      const Duration(milliseconds: 100),
+      const Duration(milliseconds: 500),
+    ]);
+    final starts = handler.highlightTrace.entries
+        .where((entry) => entry.stage == 'request_start')
+        .toList();
+    expect(starts, hasLength(2));
+    expect(starts[0].requestId, isNot(starts[1].requestId));
+    final reads = handler.highlightTrace.entries
+        .where((entry) => entry.stage == 'read_check')
+        .toList();
+    expect(reads.map((entry) => entry.reason), ['accepted', 'accepted']);
+    expect(
+        reads.every((entry) =>
+            entry.elapsed! <= TtsAudioHandler.snapshotFreshnessBudget),
+        isTrue);
+    final deliveries = handler.highlightTrace.entries
+        .where((entry) => entry.stage == 'delivery_check')
+        .toList();
+    expect(deliveries.map((entry) => entry.reason), ['accepted', 'accepted']);
+    expect(
+        deliveries.every((entry) =>
+            entry.elapsed! <= TtsAudioHandler.snapshotFreshnessBudget),
+        isTrue);
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(player.snapshotCalls, 2,
+        reason: 'A burst of frames must not create a polling loop');
+    unawaited(subscription.cancel());
+    await tester.pump();
+    await ticks.close();
+  });
+
+  testWidgets('coalesced frame retries an expired read without accepting it',
+      (tester) async {
+    final pending = Completer<SourcePositionSnapshot?>();
+    final player = _FakeAudioPlayerController()
+      ..playingValue = true
+      ..snapshotValue = (position: const Duration(milliseconds: 500), index: 0)
+      ..snapshotQueue.add(pending);
+    var now = Duration.zero;
+    final handler = TtsAudioHandler(player: player, monotonicNow: () => now)
+      ..enableHighlightTrace();
+    final ticks = StreamController<bool>.broadcast(sync: true);
+    final events = <SourcePositionEvent>[];
+    final subscription = handler
+        .sourcePositionEvents(frameTicks: ticks.stream)
+        .listen(events.add);
+    await tester.pump();
+    ticks.add(false);
+    now = const Duration(milliseconds: 11);
+    pending.complete((position: const Duration(milliseconds: 100), index: 0));
+    await tester.pump();
+    expect(player.snapshotCalls, 2);
+    expect(events.single.snapshot, player.snapshotValue);
+    expect(
+        handler.highlightTrace.entries.any((entry) =>
+            entry.stage == 'read_check' &&
+            entry.reason == 'expired' &&
+            entry.elapsed! > TtsAudioHandler.snapshotFreshnessBudget),
+        isTrue);
+    expect(
+        handler.highlightTrace.entries.any((entry) =>
+            entry.stage == 'source_unavailable' && entry.reason == 'expired'),
+        isTrue);
+    unawaited(subscription.cancel());
+    await tester.pump();
+    await ticks.close();
+  });
+
+  testWidgets('coalesced frames keep timed-out native calls bounded',
+      (tester) async {
+    final first = Completer<SourcePositionSnapshot?>();
+    final second = Completer<SourcePositionSnapshot?>();
+    final player = _FakeAudioPlayerController()
+      ..playingValue = true
+      ..snapshotValue = (position: const Duration(milliseconds: 500), index: 0)
+      ..snapshotQueue.addAll([first, second]);
+    final handler =
+        TtsAudioHandler(player: player, monotonicNow: () => Duration.zero)
+          ..enableSnapshotDiagnostics(true)
+          ..enableHighlightTrace();
+    final ticks = StreamController<bool>.broadcast(sync: true);
+    final events = <SourcePositionEvent>[];
+    final subscription = handler
+        .sourcePositionEvents(frameTicks: ticks.stream)
+        .listen(events.add);
+    await tester.pump();
+    ticks.add(false);
+    ticks.add(false);
+    await tester.pump(TtsAudioHandler.snapshotFreshnessBudget);
+    expect(player.snapshotCalls, 2,
+        reason: 'A queued frame triggers a fresh request after timeout');
+    ticks.add(false);
+    ticks.add(false);
+    await tester.pump(TtsAudioHandler.snapshotFreshnessBudget);
+    expect(player.snapshotCalls, 2,
+        reason: 'Timed-out native calls still occupy both slots');
+    expect(handler.snapshotDiagnostics['source.slot_limit'], 1);
+    expect(events, isEmpty, reason: 'Unavailable samples emit no null');
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(player.snapshotCalls, 2);
+    first.complete((position: const Duration(milliseconds: 100), index: 0));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 25));
+    expect(player.snapshotCalls, 3);
+    expect(events.single.snapshot, player.snapshotValue);
+    second.complete((position: const Duration(milliseconds: 200), index: 0));
+    await tester.pump();
+    expect(events.single.snapshot, player.snapshotValue,
+        reason: 'Late native results cannot replace the fresh sample');
+    unawaited(subscription.cancel());
+    await tester.pump();
+    await ticks.close();
+  });
+
+  for (final state in [
+    'paused',
+    'suppressed',
+    'background',
+    'cancelled',
+    'replaced'
+  ]) {
+    testWidgets('queued frame is dropped when $state before completion',
+        (tester) async {
+      final pending = Completer<SourcePositionSnapshot?>();
+      final player = _FakeAudioPlayerController()
+        ..playingValue = true
+        ..snapshotValue =
+            (position: const Duration(milliseconds: 500), index: 0)
+        ..snapshotQueue.add(pending);
+      final handler =
+          TtsAudioHandler(player: player, monotonicNow: () => Duration.zero);
+      final ticks = StreamController<bool>.broadcast(sync: true);
+      final events = <SourcePositionEvent>[];
+      var foreground = true;
+      final subscription = handler
+          .sourcePositionEvents(
+              frameTicks: ticks.stream, canSample: () => foreground)
+          .listen(events.add);
+      await tester.pump();
+      ticks.add(false);
+      ticks.add(false);
+      if (state == 'paused') player.playingValue = false;
+      if (state == 'suppressed') player.nativePlayingOverride = false;
+      if (state == 'background') foreground = false;
+      if (state == 'replaced') handler.invalidatePendingSource();
+      if (state == 'cancelled') {
+        unawaited(subscription.cancel());
+        await tester.pump();
+      }
+      pending.complete((position: const Duration(milliseconds: 100), index: 0));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(player.snapshotCalls, 1,
+          reason: 'No queued frame may restart sampling while $state');
+      if (state == 'replaced') {
+        expect(events, hasLength(1));
+        expect(events.single.snapshot, isNull,
+            reason: 'Source replacement explicitly clears the old highlight');
+      }
+      if (state == 'background') {
+        expect(events, isEmpty);
+        foreground = true;
+        ticks.add(true);
+        await tester.pump();
+        expect(player.snapshotCalls, 2);
+        expect(events.single.snapshot, player.snapshotValue);
+      }
+      if (state != 'cancelled') {
+        unawaited(subscription.cancel());
+        await tester.pump();
+      }
+      await ticks.close();
+    });
+  }
+
+  testWidgets('forced lifecycle refresh and frames share one follow-up read',
+      (tester) async {
+    final pending = Completer<SourcePositionSnapshot?>();
+    final player = _FakeAudioPlayerController()
+      ..playingValue = true
+      ..snapshotValue = (position: const Duration(milliseconds: 500), index: 0)
+      ..snapshotQueue.add(pending);
+    final handler =
+        TtsAudioHandler(player: player, monotonicNow: () => Duration.zero)
+          ..enableHighlightTrace();
+    final ticks = StreamController<bool>.broadcast(sync: true);
+    final events = <SourcePositionEvent>[];
+    final subscription = handler
+        .sourcePositionEvents(frameTicks: ticks.stream)
+        .listen(events.add);
+    await tester.pump();
+    ticks.add(false);
+    ticks.add(true);
+    ticks.add(false);
+    ticks.add(false);
+    pending.complete((position: const Duration(milliseconds: 100), index: 0));
+    await tester.pump();
+    expect(player.snapshotCalls, 2);
+    expect(events.single.snapshot, player.snapshotValue);
+    expect(
+        handler.highlightTrace.entries.any((entry) =>
+            entry.stage == 'source_discarded' && entry.reason == 'invalidated'),
+        isTrue);
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(player.snapshotCalls, 2);
+    unawaited(subscription.cancel());
+    await tester.pump();
+    await ticks.close();
+  });
+
+  testWidgets(
+      'revision invalidation replaces a queued frame with one fresh read',
+      (tester) async {
+    final pending = Completer<SourcePositionSnapshot?>();
+    final player = _FakeAudioPlayerController()
+      ..playingValue = true
+      ..snapshotValue = (position: const Duration(milliseconds: 500), index: 0)
+      ..snapshotQueue.add(pending);
+    final handler =
+        TtsAudioHandler(player: player, monotonicNow: () => Duration.zero)
+          ..enableHighlightTrace();
+    final ticks = StreamController<bool>.broadcast(sync: true);
+    final events = <SourcePositionEvent>[];
+    final subscription = handler
+        .sourcePositionEvents(frameTicks: ticks.stream)
+        .listen(events.add);
+    await tester.pump();
+    ticks.add(false);
+    ticks.add(false);
+    final speed = handler.setPlaybackSpeed(1.5);
+    await tester.pump();
+    await speed;
+    expect(player.snapshotCalls, 1);
+    pending.complete((position: const Duration(milliseconds: 100), index: 0));
+    await tester.pump();
+    expect(player.snapshotCalls, 2);
+    expect(events.single.snapshot, player.snapshotValue);
+    expect(
+        handler.highlightTrace.entries.any((entry) =>
+            entry.stage == 'source_discarded' && entry.reason == 'invalidated'),
+        isTrue);
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(player.snapshotCalls, 2);
+    unawaited(subscription.cancel());
+    await tester.pump();
+    await ticks.close();
+  });
+
   testWidgets(
       'source frame sampling stops in background, pause and suppression',
       (tester) async {

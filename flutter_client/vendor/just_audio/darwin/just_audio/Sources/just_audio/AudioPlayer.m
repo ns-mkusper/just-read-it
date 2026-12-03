@@ -10,6 +10,14 @@
 #import <AVFoundation/AVFoundation.h>
 #import <stdlib.h>
 #include <TargetConditionals.h>
+#if TARGET_OS_IOS && DEBUG
+#import <UIKit/UIKit.h>
+#import <mach/mach_time.h>
+#import <mach/kern_return.h>
+#import <dispatch/dispatch.h>
+#import "JriCiSampleState.h"
+#import "JriCiSeekState.h"
+#endif
 
 #define TREADMILL_SIZE 2
 
@@ -49,6 +57,22 @@
     BOOL _justAdvanced;
     BOOL _enqueuedAll;
     NSDictionary<NSString *, NSObject *> *_icyMetadata;
+#if TARGET_OS_IOS && DEBUG
+    NSString *_ciToken;
+    UIWindowScene *_ciScene API_AVAILABLE(ios(13.0));
+    AVPlayerItem *_ciItem;
+    int _ciIndex;
+    NSString *_ciFailure;
+    NSMutableArray<NSDictionary *> *_ciEvents;
+    NSMutableArray *_ciObservers;
+    uint64_t _ciRecorderGeneration;
+    BOOL _ciInitialSeekAmbiguous;
+    JriCiSeekState _ciSeekState;
+    void (^_ciSeekCancel)(void);
+    NSString *_ciSeekToken;
+    NSNumber *_ciSeekRequest;
+    int _ciSequence;
+#endif
 }
 
 - (instancetype)initWithRegistrar:(NSObject<FlutterPluginRegistrar> *)registrar playerId:(NSString*)idParam loadConfiguration:(NSDictionary *)loadConfiguration {
@@ -126,6 +150,32 @@
         } else if ([@"pause" isEqualToString:call.method]) {
             [self pause];
             result(@{});
+#if TARGET_OS_IOS && DEBUG
+        } else if ([@"jriCiSeekFirst" isEqualToString:call.method]) {
+            if (@available(iOS 13.0, *)) {
+                [self ciSeekFirst:request result:result];
+            } else {
+                result([self ciError:@"ios_version"]);
+            }
+        } else if ([@"jriCiCancelSeekFirst" isEqualToString:call.method]) {
+            if (@available(iOS 13.0, *)) {
+                result([self ciCancelSeekFirst:request]);
+            } else {
+                result([self ciError:@"ios_version"]);
+            }
+        } else if ([@"jriCiArm" isEqualToString:call.method] ||
+                   [@"jriCiSnapshot" isEqualToString:call.method] ||
+                   [@"jriCiLifecycle" isEqualToString:call.method] ||
+                   [@"jriCiDisarm" isEqualToString:call.method]) {
+            if (@available(iOS 13.0, *)) {
+                if ([call.method isEqualToString:@"jriCiArm"]) result([self ciArm:request]);
+                else if ([call.method isEqualToString:@"jriCiSnapshot"]) result([self ciSnapshotForToken:request[@"token"]]);
+                else if ([call.method isEqualToString:@"jriCiLifecycle"]) result([self ciLifecycleForToken:request[@"token"]]);
+                else result([self ciDisarmForToken:request[@"token"]]);
+            } else {
+                result([self ciError:@"ios_version"]);
+            }
+#endif
         } else if ([@"setVolume" isEqualToString:call.method]) {
             [self setVolume:(float)[request[@"volume"] doubleValue]];
             result(@{});
@@ -158,7 +208,22 @@
             result(@{});
         } else if ([@"seek" isEqualToString:call.method]) {
             CMTime position = request[@"position"] == (id)[NSNull null] ? kCMTimePositiveInfinity : CMTimeMake([request[@"position"] longLongValue], 1000000);
+#if TARGET_OS_IOS && DEBUG
+            if (@available(iOS 13.0, *)) {
+                void (^cancel)(void) = _ciSeekCancel;
+                if (cancel) cancel();
+            }
+            JriCiSeekTicket ticket;
+            @synchronized (self) {
+                ticket = JriCiSeekBegin(&_ciSeekState);
+            }
+#endif
             [self seek:position index:request[@"index"] completionHandler:^(BOOL finished) {
+#if TARGET_OS_IOS && DEBUG
+                @synchronized (self) {
+                    JriCiSeekFinish(&self->_ciSeekState, ticket, finished);
+                }
+#endif
                 result(@{});
             }];
         } else if ([@"concatenatingInsertAll" isEqualToString:call.method]) {
@@ -181,6 +246,324 @@
         result(flutterError);
     }
 }
+
+#if TARGET_OS_IOS && DEBUG
+- (FlutterError *)ciError:(NSString *)reason {
+    return [FlutterError errorWithCode:@"jri_ci_unavailable" message:reason details:nil];
+}
+
+- (void)ciRejectSeek:(NSString *)reason result:(FlutterResult)result {
+    @synchronized (self) {
+        JriCiSeekMarkUnconfirmed(&_ciSeekState);
+    }
+    result([self ciError:reason]);
+}
+
+- (void)ciSeekFirst:(NSDictionary *)request result:(FlutterResult)result API_AVAILABLE(ios(13.0)) {
+    NSString *token = request[@"token"];
+    NSNumber *requestId = request[@"requestId"];
+    if (![NSThread isMainThread] || ![token isKindOfClass:[NSString class]] ||
+        ![requestId isKindOfClass:[NSNumber class]] || requestId.longLongValue <= 0 ||
+        [token rangeOfString:@"^[a-f0-9]{32}$" options:NSRegularExpressionSearch].location == NSNotFound) {
+        result([self ciError:@"invalid_ci_seek"]);
+        return;
+    }
+    if (_ciToken || _ciSeekCancel || _ciInitialSeekAmbiguous || !_player ||
+        !_player.currentItem || _playing || _player.rate != 0 ||
+        _player.timeControlStatus != AVPlayerTimeControlStatusPaused ||
+        _processingState != ready || CMTIME_IS_VALID(_seekPos) ||
+        !_indexedAudioSources.count || _index < 0 || _index >= _indexedAudioSources.count) {
+        [self ciRejectSeek:@"ci_seek_not_ready" result:result];
+        return;
+    }
+    IndexedAudioSource *source = _indexedAudioSources[0];
+    if (![source isKindOfClass:[UriAudioSource class]] ||
+        ![[NSURL URLWithString:((UriAudioSource *)source).uri] isFileURL]) {
+        [self ciRejectSeek:@"ci_seek_unsupported_source" result:result];
+        return;
+    }
+    AVPlayerItem *target = source.playerItem;
+    if (!target || target.status != AVPlayerItemStatusReadyToPlay) {
+        [self ciRejectSeek:@"ci_seek_target_not_ready" result:result];
+        return;
+    }
+    JriCiSeekTicket ticket;
+    @synchronized (self) {
+        const char *priorFailure = JriCiSeekFailure(&_ciSeekState);
+        if (priorFailure) {
+            result([self ciError:[NSString stringWithUTF8String:priorFailure]]);
+            return;
+        }
+        ticket = JriCiSeekBegin(&_ciSeekState);
+    }
+    __block JriCiSeekResolution resolution = {0};
+    __weak AudioPlayer *weakSelf = self;
+    void (^finish)(BOOL, NSString *) = ^(BOOL finished, NSString *reason) {
+        if (!JriCiSeekClaimResolution(&resolution)) return;
+        AudioPlayer *player = weakSelf;
+        if (!player) {
+            result([FlutterError errorWithCode:@"jri_ci_unavailable" message:@"ci_seek_disposed" details:nil]);
+            return;
+        }
+        BOOL success = NO;
+        @synchronized (player) {
+            BOOL ownsTicket = player->_ciSeekState.generation == ticket.generation &&
+                player->_ciSeekState.pending && player->_ciSeekState.request == ticket.request;
+            BOOL sameItem = player->_indexedAudioSources.count > 0 &&
+                player->_indexedAudioSources[0] == source && player->_index == 0 &&
+                player->_player.currentItem == target;
+            success = finished && ownsTicket && sameItem && !player->_playing &&
+                !player->_ciSeekState.cancelled && !player->_ciSeekState.unconfirmed &&
+                player->_player.rate == 0 &&
+                player->_player.timeControlStatus == AVPlayerTimeControlStatusPaused &&
+                target.status == AVPlayerItemStatusReadyToPlay;
+            if (ownsTicket) {
+                if (!success) [target cancelPendingSeeks];
+                JriCiSeekFinish(&player->_ciSeekState, ticket, success);
+                player->_seekPos = kCMTimeInvalid;
+                if (sameItem) {
+                    if (target.status != AVPlayerItemStatusReadyToPlay || target.playbackBufferEmpty)
+                        [player enterBuffering:@"ci seek finished"];
+                    else [player leaveBuffering:@"ci seek finished"];
+                    [player updatePosition];
+                    [player broadcastPlaybackEvent];
+                }
+            }
+            player->_ciSeekCancel = nil;
+            player->_ciSeekToken = nil;
+            player->_ciSeekRequest = nil;
+        }
+        if (success) result(@{@"token": token, @"requestId": requestId, @"confirmed": @(YES)});
+        else result([player ciError:reason ?: @"ci_seek_invalidated"]);
+    };
+    _ciSeekToken = [token copy];
+    _ciSeekRequest = requestId;
+    _ciSeekCancel = ^{ finish(NO, @"ci_seek_invalidated"); };
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        finish(NO, @"ci_seek_timeout");
+    });
+    @try {
+        _seekPos = kCMTimeZero;
+        [self updatePosition];
+        [self enqueueFrom:0];
+        if (_player.currentItem != target) {
+            finish(NO, @"ci_seek_item_changed");
+            return;
+        }
+        [self enterBuffering:@"ci seek"];
+        [self broadcastPlaybackEvent];
+        [target cancelPendingSeeks];
+        [target seekToTime:kCMTimeZero toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero completionHandler:^(BOOL finished) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                finish(finished, finished ? nil : @"ci_seek_cancelled");
+            });
+        }];
+    } @catch (NSException *exception) {
+        finish(NO, @"ci_seek_setup_failed");
+    }
+}
+
+- (id)ciCancelSeekFirst:(NSDictionary *)request API_AVAILABLE(ios(13.0)) {
+    NSString *token = request[@"token"];
+    NSNumber *requestId = request[@"requestId"];
+    if (![NSThread isMainThread] || ![token isKindOfClass:[NSString class]] ||
+        ![requestId isKindOfClass:[NSNumber class]] || requestId.longLongValue <= 0 ||
+        [token rangeOfString:@"^[a-f0-9]{32}$" options:NSRegularExpressionSearch].location == NSNotFound) {
+        return [self ciError:@"invalid_ci_seek"];
+    }
+    void (^cancel)(void) = _ciSeekCancel;
+    BOOL matches = cancel && [_ciSeekToken isEqualToString:token] &&
+        [_ciSeekRequest isEqualToNumber:requestId];
+    if (matches) cancel();
+    return @{@"token": token, @"requestId": requestId, @"cancelled": @(matches)};
+}
+
+- (void)ciClear API_AVAILABLE(ios(13.0)) {
+    @synchronized (self) {
+        _ciRecorderGeneration++;
+        NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+        for (id observer in _ciObservers) [center removeObserver:observer];
+        _ciObservers = nil;
+        _ciToken = nil;
+        _ciScene = nil;
+        _ciItem = nil;
+        _ciEvents = nil;
+        _ciFailure = nil;
+    }
+}
+
+- (id)ciSample:(NSString *)event API_AVAILABLE(ios(13.0)) {
+    if (_ciFailure) return [self ciError:_ciFailure];
+    if (_ciInitialSeekAmbiguous) {
+        _ciFailure = @"initial_seek_unverified";
+        return [self ciError:_ciFailure];
+    }
+    const char *seekFailure = JriCiSeekFailure(&_ciSeekState);
+    if (seekFailure) {
+        _ciFailure = [NSString stringWithUTF8String:seekFailure];
+        return [self ciError:_ciFailure];
+    }
+    AVPlayerItem *item = _player.currentItem;
+    int index = [self indexForItem:(IndexedPlayerItem *)item];
+    if (!_ciToken || !_player || !item || item != _ciItem || index != _ciIndex ||
+        index != _index || item.status != AVPlayerItemStatusReadyToPlay ||
+        _processingState == none || _processingState == loading ||
+        CMTIME_IS_VALID(_seekPos)) {
+        _ciFailure = @"player_or_item_unavailable";
+        return [self ciError:_ciFailure];
+    }
+    mach_timebase_info_data_t timebase;
+    if (mach_timebase_info(&timebase) != KERN_SUCCESS || !timebase.numer || !timebase.denom) {
+        _ciFailure = @"clock_unavailable";
+        return [self ciError:_ciFailure];
+    }
+    // Matching endpoint observations do not exclude changes between reads.
+    uint64_t before = mach_absolute_time();
+    AVPlayerItem *itemBefore = _player.currentItem;
+    float rateBefore = _player.rate;
+    AVPlayerTimeControlStatus statusBefore = _player.timeControlStatus;
+    CMTime time = _player.currentTime;
+    AVPlayerTimeControlStatus statusAfter = _player.timeControlStatus;
+    float rateAfter = _player.rate;
+    AVPlayerItem *itemAfter = _player.currentItem;
+    uint64_t after = mach_absolute_time();
+    if (itemBefore != item || itemAfter != item ||
+        !JriCiSampleStateMatches(rateBefore, statusBefore, rateAfter, statusAfter)) {
+        _ciFailure = @"player_state_changed_during_sample";
+        return [self ciError:_ciFailure];
+    }
+    if (!CMTIME_IS_NUMERIC(time) || time.timescale <= 0 ||
+        time.epoch != 0 || CMTimeCompare(time, kCMTimeZero) < 0) {
+        _ciFailure = @"invalid_native_time";
+        return [self ciError:_ciFailure];
+    }
+    CMTime micros = CMTimeConvertScale(time, 1000000, kCMTimeRoundingMethod_RoundTowardZero);
+    if (!CMTIME_IS_NUMERIC(micros) || micros.value < 0) {
+        _ciFailure = @"invalid_native_time";
+        return [self ciError:_ciFailure];
+    }
+    return @{@"event": event, @"sequence": @(_ciSequence++), @"positionUs": @(micros.value),
+             @"index": @(index), @"beforeTicks": @(before), @"afterTicks": @(after),
+             @"timebaseNumer": @(timebase.numer), @"timebaseDenom": @(timebase.denom),
+             @"rate": @(rateBefore), @"timeControlStatus": @(statusBefore)};
+}
+
+- (id)ciArm:(NSDictionary *)request API_AVAILABLE(ios(13.0)) {
+    @synchronized (self) {
+        NSString *token = request[@"token"];
+        NSNumber *expectedIndex = request[@"index"];
+        if (![NSThread isMainThread] || ![token isKindOfClass:[NSString class]] ||
+            ![expectedIndex isKindOfClass:[NSNumber class]] || _ciToken ||
+            [token rangeOfString:@"^[a-f0-9]{32}$" options:NSRegularExpressionSearch].location == NSNotFound) {
+            return [self ciError:@"invalid_arm"];
+        }
+        UIWindowScene *scene = nil;
+        for (UIScene *candidate in UIApplication.sharedApplication.connectedScenes) {
+            if ([candidate isKindOfClass:[UIWindowScene class]] &&
+                candidate.activationState == UISceneActivationStateForegroundActive) {
+                if (scene) return [self ciError:@"ambiguous_scene"];
+                scene = (UIWindowScene *)candidate;
+            }
+        }
+        AVPlayerItem *item = _player.currentItem;
+        int index = [self indexForItem:(IndexedPlayerItem *)item];
+        if (!scene || !item || index < 0 || index != expectedIndex.intValue ||
+            [_indexedAudioSources[index] isKindOfClass:[ClippingAudioSource class]]) {
+            return [self ciError:@"scene_or_item_unavailable"];
+        }
+        _ciToken = [token copy];
+        const uint64_t recorderGeneration = ++_ciRecorderGeneration;
+        _ciScene = scene;
+        _ciItem = item;
+        _ciIndex = index;
+        _ciEvents = [NSMutableArray array];
+        _ciSequence = 0;
+        id sample = [self ciSample:@"arm"];
+        if ([sample isKindOfClass:[FlutterError class]]) {
+            [self ciClear];
+            return sample;
+        }
+        NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+        _ciObservers = [NSMutableArray array];
+        __weak AudioPlayer *weakSelf = self;
+        for (NSString *name in @[UISceneDidEnterBackgroundNotification,
+                                 UISceneWillEnterForegroundNotification,
+                                 UISceneDidActivateNotification]) {
+            id observer = [center addObserverForName:name object:scene queue:nil usingBlock:^(NSNotification *notification) {
+                uint64_t callbackTicks = mach_absolute_time();
+                AudioPlayer *player = weakSelf;
+                [player ciLifecycleNotification:notification generation:recorderGeneration scene:scene callbackTicks:callbackTicks];
+            }];
+            [_ciObservers addObject:observer];
+        }
+        id timeObserver = [center addObserverForName:AVPlayerItemTimeJumpedNotification object:item queue:nil usingBlock:^(NSNotification *notification) {
+            AudioPlayer *player = weakSelf;
+            [player ciTimeJumped:notification generation:recorderGeneration item:item];
+        }];
+        [_ciObservers addObject:timeObserver];
+        return sample;
+    }
+}
+
+- (void)ciTimeJumped:(NSNotification *)notification generation:(uint64_t)generation item:(AVPlayerItem *)item API_AVAILABLE(ios(13.0)) {
+    @synchronized (self) {
+        if (_ciToken && generation == _ciRecorderGeneration &&
+            item == _ciItem && notification.object == item) {
+            _ciFailure = @"time_jump";
+        }
+    }
+}
+
+- (void)ciLifecycleNotification:(NSNotification *)notification generation:(uint64_t)generation scene:(UIWindowScene *)scene callbackTicks:(uint64_t)callbackTicks API_AVAILABLE(ios(13.0)) {
+    @synchronized (self) {
+        if (!_ciToken || _ciFailure || generation != _ciRecorderGeneration ||
+            scene != _ciScene || notification.object != scene) return;
+        if (![NSThread isMainThread]) { _ciFailure = @"lifecycle_thread"; return; }
+        NSArray<NSString *> *names = @[UISceneDidEnterBackgroundNotification,
+                                      UISceneWillEnterForegroundNotification,
+                                      UISceneDidActivateNotification];
+        NSArray<NSString *> *events = @[@"background", @"foreground", @"active"];
+        NSUInteger step = _ciEvents.count;
+        if (step >= names.count || ![notification.name isEqualToString:names[step]] ||
+            notification.object != _ciScene) {
+            _ciFailure = @"lifecycle_order";
+            return;
+        }
+        id sample = [self ciSample:events[step]];
+        if (![sample isKindOfClass:[FlutterError class]]) {
+            NSMutableDictionary *record = [sample mutableCopy];
+            record[@"callbackTicks"] = @(callbackTicks);
+            [_ciEvents addObject:record];
+        }
+    }
+}
+
+- (id)ciSnapshotForToken:(NSString *)token API_AVAILABLE(ios(13.0)) {
+    @synchronized (self) {
+        if (![NSThread isMainThread] || !_ciToken || ![_ciToken isEqual:token]) return [self ciError:@"token_mismatch"];
+        return [self ciSample:@"snapshot"];
+    }
+}
+
+- (id)ciLifecycleForToken:(NSString *)token API_AVAILABLE(ios(13.0)) {
+    @synchronized (self) {
+        if (![NSThread isMainThread] || !_ciToken || ![_ciToken isEqual:token]) return [self ciError:@"token_mismatch"];
+        if (_ciFailure) return [self ciError:_ciFailure];
+        if (_ciEvents.count != 3) return [self ciError:@"lifecycle_incomplete"];
+        id sample = [self ciSample:@"validation"];
+        if ([sample isKindOfClass:[FlutterError class]]) return sample;
+        return @{@"token": _ciToken, @"events": [_ciEvents copy]};
+    }
+}
+
+- (id)ciDisarmForToken:(NSString *)token API_AVAILABLE(ios(13.0)) {
+    @synchronized (self) {
+        if (!_ciToken || ![_ciToken isEqual:token]) return [self ciError:@"token_mismatch"];
+        [self ciClear];
+        return @{};
+    }
+}
+#endif
 
 - (AVQueuePlayer *)player {
     return _player;
@@ -589,6 +972,17 @@
 }
 
 - (void)load:(NSDictionary *)source initialPosition:(CMTime)initialPosition initialIndex:(NSNumber *)initialIndex result:(FlutterResult)result {
+#if TARGET_OS_IOS && DEBUG
+    if (@available(iOS 13.0, *)) {
+        void (^cancel)(void) = _ciSeekCancel;
+        if (cancel) cancel();
+    }
+    @synchronized (self) {
+        if (_ciToken) _ciFailure = @"source_changed";
+        JriCiSeekNewSource(&_ciSeekState);
+        _ciInitialSeekAmbiguous = CMTIME_IS_VALID(initialPosition);
+    }
+#endif
     if (_playing) {
         [_player pause];
     }
@@ -765,7 +1159,13 @@
                       ofObject:(id)object
                         change:(NSDictionary<NSString *,id> *)change
                        context:(void *)context {
-
+#if TARGET_OS_IOS && DEBUG
+    if (object == _player && [keyPath isEqualToString:@"currentItem"]) {
+        @synchronized (self) {
+            if (_ciToken && _player.currentItem != _ciItem) _ciFailure = @"item_changed";
+        }
+    }
+#endif
     if ([keyPath isEqualToString:@"status"]) {
         IndexedPlayerItem *playerItem = (IndexedPlayerItem *)object;
         AVPlayerItemStatus status = AVPlayerItemStatusUnknown;
@@ -1191,6 +1591,11 @@
 }
 
 - (void)seek:(CMTime)position index:(NSNumber *)newIndex completionHandler:(void (^)(BOOL))completionHandler {
+#if TARGET_OS_IOS && DEBUG
+    @synchronized (self) {
+        if (_ciToken) _ciFailure = @"seek";
+    }
+#endif
     if (_processingState == none || _processingState == loading) {
         if (completionHandler) {
             completionHandler(NO);
@@ -1223,7 +1628,8 @@
             [self updatePosition];
             [self enqueueFrom:index];
             IndexedAudioSource *source = _indexedAudioSources[_index];
-            if (abs((int)(1000 * CMTimeGetSeconds(CMTimeSubtract(source.position, position)))) > 100) {
+            BOOL needsSeek = abs((int)(1000 * CMTimeGetSeconds(CMTimeSubtract(source.position, position)))) > 100;
+            if (needsSeek) {
                 [self enterBuffering:@"seek to index"];
                 [self updatePosition];
                 [self broadcastPlaybackEvent];
@@ -1259,6 +1665,11 @@
                     }
                 }];
             } else {
+#if TARGET_OS_IOS && DEBUG
+                @synchronized (self) {
+                    JriCiSeekMarkUnconfirmed(&_ciSeekState);
+                }
+#endif
                 _seekPos = kCMTimeInvalid;
                 if (_playing) {
                     if (@available(iOS 10.0, *)) {
@@ -1327,6 +1738,16 @@
 }
 
 - (void)dispose:(BOOL)calledFromDealloc {
+#if TARGET_OS_IOS && DEBUG
+    if (@available(iOS 13.0, *)) {
+        void (^cancel)(void) = _ciSeekCancel;
+        if (cancel) cancel();
+    }
+    @synchronized (self) {
+        JriCiSeekNewSource(&_ciSeekState);
+    }
+    if (@available(iOS 13.0, *)) [self ciClear];
+#endif
     if (!_player) return;
     if (_processingState != none) {
         [_player pause];
