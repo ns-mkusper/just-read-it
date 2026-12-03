@@ -1,9 +1,6 @@
 #!/usr/bin/env bash
 set -euxo pipefail
 
-mkdir -p build/screenshots
-: > build/screenshots/flutter-run.log
-
 collect_simulator_diagnostics() {
   local reason="$1"
   if [ -z "${DEVICE_ID:-}" ]; then
@@ -17,13 +14,6 @@ collect_simulator_diagnostics() {
     --predicate 'process == "Runner" OR eventMessage CONTAINS "justReadIt" OR eventMessage CONTAINS "Flutter"' \
     > "build/screenshots/ios-simulator-${reason}.log" 2>&1 || true
 }
-
-trap 'collect_simulator_diagnostics failure' ERR
-
-if ! command -v xcrun >/dev/null 2>&1; then
-  echo "xcrun is required for iOS simulator validation" >&2
-  exit 1
-fi
 
 resolve_simulator() {
   python3 - <<'PY'
@@ -64,33 +54,23 @@ raise SystemExit('No available iPhone simulator found')
 PY
 }
 
-wait_for_log() {
-  local marker="$1"
-  local timeout_seconds="$2"
-  local deadline=$((SECONDS + timeout_seconds))
+wait_for_ios_background_ready() {
+  local drive_pid="$1" token="$2" timeout_seconds="$3"
+  local deadline=$((SECONDS + timeout_seconds)) container ready
   while (( SECONDS < deadline )); do
-    if grep -q "$marker" build/screenshots/flutter-run.log; then
+    if ! kill -0 "$drive_pid" 2>/dev/null; then
+      echo "Flutter drive exited before iOS background readiness" >&2
+      return 1
+    fi
+    container=$(xcrun simctl get_app_container "$DEVICE_ID" com.example.justReadIt data 2>/dev/null) || container=''
+    ready="$container/Documents/jri-background-$token.ready"
+    if [ -n "$container" ] && [ -f "$ready" ] && [ "$(< "$ready")" = "$token" ]; then
+      IOS_BACKGROUND_CONTAINER="$container"
       return 0
     fi
     sleep 1
   done
-  echo "Timed out waiting for log marker: $marker" >&2
-  tail -200 build/screenshots/flutter-run.log >&2 || true
-  return 1
-}
-
-wait_for_log_after_line() {
-  local marker="$1"
-  local timeout_seconds="$2"
-  local start_line="$3"
-  local deadline=$((SECONDS + timeout_seconds))
-  while (( SECONDS < deadline )); do
-    if tail -n +"$start_line" build/screenshots/flutter-run.log | grep -q "$marker"; then
-      return 0
-    fi
-    sleep 1
-  done
-  echo "Timed out waiting for log marker after line $start_line: $marker" >&2
+  echo "Timed out waiting for iOS background readiness" >&2
   tail -200 build/screenshots/flutter-run.log >&2 || true
   return 1
 }
@@ -99,12 +79,16 @@ run_flutter_drive_logged() {
   local timeout_seconds="$1"
   local log_mode="$2"
   shift 2
-  python3 - "$timeout_seconds" "$log_mode" build/screenshots/flutter-run.log "$@" <<'PY'
+  local status_file status=0
+  status_file=$(mktemp "${TMPDIR:-/tmp}/jri-drive-status.XXXXXX") || return 125
+  if JRI_DRIVE_STATUS_PATH="$status_file" python3 - "$timeout_seconds" "$log_mode" build/screenshots/flutter-run.log "$@" <<'PY'
 import os
+import queue
 import selectors
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 timeout_seconds = int(sys.argv[1])
@@ -113,81 +97,215 @@ log_path = sys.argv[3]
 cmd = sys.argv[4:]
 deadline = time.monotonic() + timeout_seconds
 selector = selectors.DefaultSelector()
+requested_stop = False
 
-with open(log_path, 'w' if log_mode == 'write' else 'a', buffering=1) as log:
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
-        preexec_fn=os.setsid,
-    )
-    selector.register(proc.stdout, selectors.EVENT_READ)
-    timed_out = False
-    while proc.poll() is None:
-        for key, _ in selector.select(timeout=1):
-            line = key.fileobj.readline()
-            if line:
-                sys.stdout.write(line)
-                sys.stdout.flush()
-                log.write(line)
-        if time.monotonic() > deadline:
-            timed_out = True
-            message = f'JRI_FLUTTER_DRIVE_TIMEOUT_AFTER_SECONDS={timeout_seconds}\n'
-            sys.stderr.write(message)
-            log.write(message)
+def request_stop(_signum, _frame):
+    global requested_stop
+    requested_stop = True
+
+signal.signal(signal.SIGTERM, request_stop)
+
+with open(log_path, 'wb' if log_mode == 'write' else 'ab', buffering=0) as log:
+    output = queue.Queue(maxsize=32)
+    console_truncated = False
+
+    def console_writer():
+        while True:
+            chunk = output.get()
+            if chunk is None:
+                return
             try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            except Exception:
-                proc.terminate()
+                view = memoryview(chunk)
+                while view:
+                    view = view[os.write(sys.stdout.fileno(), view):]
+            except OSError:
+                return
+
+    writer = threading.Thread(target=console_writer, daemon=True)
+    writer.start()
+
+    def forward(chunk):
+        global console_truncated
+        log.write(chunk)
+        try:
+            output.put_nowait(chunk)
+        except queue.Full:
+            if not console_truncated:
+                log.write(b'\nJRI_CONSOLE_BACKPRESSURE: full output retained in flutter-run.log\n')
+                console_truncated = True
+
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            start_new_session=True)
+    fd = proc.stdout.fileno()
+    os.set_blocking(fd, False)
+    selector.register(fd, selectors.EVENT_READ)
+    stopping_at = None
+    killed_at = None
+    result = None
+
+    def group_exists():
+        try:
+            os.killpg(proc.pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+
+    def signal_group(sig):
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            pass
+
+    while True:
+        now = time.monotonic()
+        proc.poll()  # Reap the leader so an empty group can disappear.
+        if stopping_at is None and (requested_stop or now >= deadline):
+            result = 143 if requested_stop else 124
+            if not requested_stop:
+                message = f'JRI_FLUTTER_DRIVE_TIMEOUT_AFTER_SECONDS={timeout_seconds}\n'.encode()
+                forward(message)
+            signal_group(signal.SIGTERM)
+            stopping_at = now
+        elif stopping_at is None and proc.returncode is not None:
+            result = proc.returncode
+            if group_exists():
+                signal_group(signal.SIGTERM)
+                stopping_at = now
+            else:
+                break
+        if stopping_at is not None:
+            if not group_exists():
+                break
+            if killed_at is None and now - stopping_at >= 3:
+                signal_group(signal.SIGKILL)
+                killed_at = now
+            if killed_at is not None and now - killed_at >= 5:
+                forward(b'Unable to prove Flutter drive process group terminated\n')
+                result = 125
+                break
+        for key, _ in selector.select(timeout=0.2):
             try:
-                proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                except Exception:
-                    proc.kill()
-                proc.wait()
+                chunk = os.read(key.fd, 65536)
+            except BlockingIOError:
+                continue
+            if not chunk:
+                selector.unregister(key.fd)
+            else:
+                forward(chunk)
+    # Drain only bytes already available; inherited open pipes must not block exit.
+    while True:
+        try:
+            chunk = os.read(fd, 65536)
+        except BlockingIOError:
             break
-    remaining = proc.stdout.read() if proc.stdout else ''
-    if remaining:
-        sys.stdout.write(remaining)
-        sys.stdout.flush()
-        log.write(remaining)
-    sys.exit(124 if timed_out else proc.returncode)
+        if not chunk:
+            break
+        forward(chunk)
+    try:
+        output.put_nowait(None)
+    except queue.Full:
+        pass
+    writer.join(timeout=0.2)
+    if not group_exists():
+        with open(os.environ['JRI_DRIVE_STATUS_PATH'], 'w') as status_file:
+            status_file.write('clean')
+    sys.exit(result)
 PY
+  then
+    status=0
+  else
+    status=$?
+  fi
+  if [ "$(< "$status_file")" != clean ]; then
+    echo "Flutter drive supervisor did not prove process group cleanup" >&2
+    rm -f "$status_file"
+    return 125
+  fi
+  rm -f "$status_file"
+  return "$status"
 }
 
 terminate_background_drive() {
-  local drive_pid="$1"
-  if ! kill -0 "$drive_pid" >/dev/null 2>&1; then
-    wait "$drive_pid" >/dev/null 2>&1 || true
-    return 0
+  local drive_pid="$1" status=0
+  if kill -0 "$drive_pid" >/dev/null 2>&1; then
+    # Leave the wrapper alive to wait for its supervisor, which owns and reaps
+    # the entire drive process group before it exits.
+    pkill -TERM -P "$drive_pid" >/dev/null 2>&1 || true
   fi
+  local deadline=$((SECONDS + 15))
+  while kill -0 "$drive_pid" >/dev/null 2>&1; do
+    if (( SECONDS >= deadline )); then
+      echo "Cannot prove Flutter drive supervisor terminated; refusing retry" >&2
+      return 1
+    fi
+    sleep 0.2
+  done
+  wait "$drive_pid" || status=$?
+  if [ "$status" -eq 125 ]; then
+    echo "Flutter drive process group did not terminate; refusing retry" >&2
+    return 1
+  fi
+  return 0
+}
 
-  pkill -TERM -P "$drive_pid" >/dev/null 2>&1 || true
-  kill "$drive_pid" >/dev/null 2>&1 || true
-  for _ in {1..10}; do
-    if ! kill -0 "$drive_pid" >/dev/null 2>&1; then
-      wait "$drive_pid" >/dev/null 2>&1 || true
+write_ios_handshake_signal() {
+  local token="$1" signal_name="$2"
+  local target="$IOS_BACKGROUND_CONTAINER/Documents/jri-background-$token.$signal_name"
+  printf '%s' "$token" > "$target.tmp" && mv "$target.tmp" "$target"
+}
+
+wait_for_ios_background_armed() {
+  local drive_pid="$1" token="$2" timeout_seconds="$3"
+  local deadline=$((SECONDS + timeout_seconds))
+  local path="$IOS_BACKGROUND_CONTAINER/Documents/jri-background-$token.background-armed"
+  while (( SECONDS < deadline )); do
+    if ! kill -0 "$drive_pid" 2>/dev/null; then
+      echo "Flutter drive exited before background arming" >&2
+      return 1
+    fi
+    if [ -f "$path" ] && [ "$(< "$path")" = "$token" ]; then
       return 0
     fi
     sleep 1
   done
+  echo "Timed out waiting for app background arming" >&2
+  return 1
+}
 
-  pkill -KILL -P "$drive_pid" >/dev/null 2>&1 || true
-  kill -KILL "$drive_pid" >/dev/null 2>&1 || true
-  wait "$drive_pid" >/dev/null 2>&1 || true
+wait_for_ios_background_observed() {
+  local drive_pid="$1" token="$2" timeout_seconds="$3"
+  local deadline=$((SECONDS + timeout_seconds))
+  local path="$IOS_BACKGROUND_CONTAINER/Documents/jri-background-$token.background-observed"
+  while (( SECONDS < deadline )); do
+    if ! kill -0 "$drive_pid" 2>/dev/null; then
+      echo "Flutter drive exited before background lifecycle confirmation" >&2
+      return 1
+    fi
+    if [ -f "$path" ] && [ "$(< "$path")" = "$token" ]; then
+      return 0
+    fi
+    sleep 1
+  done
+  echo "Timed out waiting for armed background lifecycle confirmation" >&2
+  return 1
+}
+
+wait_for_drive_exit() {
+  local drive_pid="$1" timeout_seconds="$2"
+  local deadline=$((SECONDS + timeout_seconds))
+  while kill -0 "$drive_pid" 2>/dev/null; do
+    if (( SECONDS >= deadline )); then
+      echo "Timed out waiting for foreground validation and drive exit" >&2
+      return 1
+    fi
+    sleep 1
+  done
 }
 
 run_long_markdown_drive_with_background_controls() {
-  local marker_start_line
-  marker_start_line=$(($(wc -l < build/screenshots/flutter-run.log) + 1))
+  local token
+  token=$(python3 -c 'import uuid; print(uuid.uuid4().hex)')
+  rm -f build/screenshots/integration_response_data.json
   run_flutter_drive_logged 3600 append \
     flutter drive \
     --driver=test_driver/integration_test.dart \
@@ -198,38 +316,184 @@ run_long_markdown_drive_with_background_controls() {
     --dart-define=JRI_EXPECTED_LONG_DOC_VOICE_LABEL='Motorola Male (Flite)' \
     --dart-define=JRI_ENABLE_IMPORT_PATH_DIALOG=true \
     --dart-define=JRI_VALIDATE_BACKGROUND_MEDIA=true \
-    --dart-define=JRI_BACKGROUND_MEDIA_EXTERNAL_CONTROLS=false &
+    --dart-define=JRI_BACKGROUND_MEDIA_EXTERNAL_CONTROLS=false \
+    --dart-define=JRI_IOS_BACKGROUND_TOKEN="$token" &
   local drive_pid=$!
 
-  if ! wait_for_log_after_line "JRI_BACKGROUND_VALIDATION_READY" 1200 "$marker_start_line"; then
+  if ! wait_for_ios_background_ready "$drive_pid" "$token" 1200; then
     xcrun simctl terminate "$DEVICE_ID" com.example.justReadIt || true
-    terminate_background_drive "$drive_pid"
+    terminate_background_drive "$drive_pid" || return 125
     return 1
   fi
-  xcrun simctl launch "$DEVICE_ID" com.apple.springboard >/dev/null 2>&1 || true
-  sleep 8
+  if ! write_ios_handshake_signal "$token" background-request ||
+     ! wait_for_ios_background_armed "$drive_pid" "$token" 30 ||
+     ! xcrun simctl launch "$DEVICE_ID" com.apple.springboard ||
+     ! wait_for_ios_background_observed "$drive_pid" "$token" 30; then
+    terminate_background_drive "$drive_pid" || return 125
+    return 1
+  fi
+  for _ in {1..8}; do
+    if ! kill -0 "$drive_pid" 2>/dev/null; then
+      echo "Flutter drive exited while app was backgrounded" >&2
+      terminate_background_drive "$drive_pid" || return 125
+      return 1
+    fi
+    sleep 1
+  done
   xcrun simctl io "$DEVICE_ID" screenshot build/screenshots/background-ios-home.png || true
-  xcrun simctl launch "$DEVICE_ID" com.example.justReadIt >/dev/null 2>&1 || true
+  if ! kill -0 "$drive_pid" 2>/dev/null ||
+     ! write_ios_handshake_signal "$token" foreground-request ||
+     ! xcrun simctl launch "$DEVICE_ID" com.example.justReadIt; then
+    terminate_background_drive "$drive_pid" || return 125
+    return 1
+  fi
+  if ! write_ios_handshake_signal "$token" resumed; then
+    terminate_background_drive "$drive_pid" || return 125
+    return 1
+  fi
 
-  wait "$drive_pid"
+  local status=0
+  if ! wait_for_drive_exit "$drive_pid" 150; then
+    terminate_background_drive "$drive_pid" || return 125
+    return 1
+  fi
+  wait "$drive_pid" || status=$?
+  if [ "$status" -ne 0 ]; then
+    return "$status"
+  fi
+  validate_long_response "$token"
 }
 
+validate_short_response() {
+  python3 - <<'PY'
+import json
+with open('build/screenshots/integration_response_data.json') as f:
+    data = json.load(f)
+if data.get('validatedPlaybackSource') is not True:
+    raise SystemExit('Short flow did not validate playback source')
+PY
+}
+
+validate_long_response() {
+  python3 - "$1" <<'PY'
+import json
+import math
+import sys
+with open('build/screenshots/integration_response_data.json') as f:
+    data = json.load(f)
+proof = data.get('iosBackgroundValidation')
+if (data.get('validatedPlaybackSource') is not True
+        or data.get('playbackWavName') != 'long_markdown_playback_sample_from_emulator.wav'
+        or type(data.get('longMarkdownFullTextLength')) is not int
+        or data['longMarkdownFullTextLength'] <= 0
+        or type(data.get('longMarkdownPlaybackStartMs')) is not int
+        or data['longMarkdownPlaybackStartMs'] < 0
+        or not isinstance(proof, dict)
+        or proof.get('token') != sys.argv[1]
+        or proof.get('lifecyclePausedAndResumed') is not True
+        or proof.get('pauseAndResumeValidated') is not True):
+    raise SystemExit('Long flow did not provide matching playback and lifecycle proof')
+for key in ('startMs', 'afterBackgroundMs', 'backgroundPositionMs', 'foregroundPositionMs',
+            'pausedMs', 'stillPausedMs', 'resumedMs', 'resumedProgressMs'):
+    if type(proof.get(key)) is not int or proof[key] < 0:
+        raise SystemExit(f'Invalid background playback position: {key}')
+if proof['foregroundPositionMs'] <= proof['backgroundPositionMs'] + 2000:
+    raise SystemExit('Playback did not advance between lifecycle pause and resume')
+if proof['afterBackgroundMs'] <= proof['startMs'] + 2000:
+    raise SystemExit('Playback did not advance during backgrounding')
+if proof['resumedProgressMs'] <= proof['stillPausedMs'] + 200:
+    raise SystemExit('Playback did not advance after resume')
+if proof['stillPausedMs'] > proof['pausedMs'] + 1000:
+    raise SystemExit('Playback advanced while paused')
+
+native = proof.get('nativeProof')
+if not isinstance(native, dict) or not isinstance(native.get('lifecycle'), list) or len(native['lifecycle']) != 3:
+    raise SystemExit('Missing native iOS playback proof')
+samples = [native.get('arm'), *native['lifecycle'], native.get('paused'),
+           native.get('stillPaused'), native.get('resumed'), native.get('resumedProgress')]
+events = ['arm', 'background', 'foreground', 'active', 'snapshot', 'snapshot', 'snapshot', 'snapshot']
+integer_fields = ('sequence', 'positionUs', 'index', 'beforeTicks', 'afterTicks', 'timebaseNumer', 'timebaseDenom', 'timeControlStatus')
+for i, (sample, event) in enumerate(zip(samples, events)):
+    if not isinstance(sample, dict) or sample.get('event') != event:
+        raise SystemExit(f'Missing native sample {event}')
+    if any(type(sample.get(k)) is not int or sample[k] < 0 for k in integer_fields):
+        raise SystemExit(f'Invalid native sample fields: {event}')
+    if (sample['timebaseNumer'] == 0 or sample['timebaseDenom'] == 0 or
+            sample['afterTicks'] < sample['beforeTicks'] or
+            sample['timeControlStatus'] not in (0, 1, 2) or
+            type(sample.get('rate')) not in (int, float) or
+            not math.isfinite(sample['rate']) or not 0 <= sample['rate'] <= 3):
+        raise SystemExit(f'Invalid native sample bounds: {event}')
+    if (sample['index'] != samples[0]['index'] or
+            sample['timebaseNumer'] != samples[0]['timebaseNumer'] or
+            sample['timebaseDenom'] != samples[0]['timebaseDenom']):
+        raise SystemExit('Native player item or clock changed')
+    if i and (sample['sequence'] <= samples[i-1]['sequence'] or
+              sample['beforeTicks'] < samples[i-1]['afterTicks']):
+        raise SystemExit('Stale native sample')
+    if 1 <= i <= 3:
+        callback = sample.get('callbackTicks')
+        if (type(callback) is not int or callback < samples[i-1]['afterTicks'] or
+                callback > sample['beforeTicks']):
+            raise SystemExit('Invalid native lifecycle callback bounds')
+for sample in samples[:4] + samples[6:]:
+    if sample['timeControlStatus'] != 2 or sample['rate'] <= 0:
+        raise SystemExit('Native playback was not playing')
+for sample in samples[4:6]:
+    if sample['timeControlStatus'] != 0 or sample['rate'] != 0:
+        raise SystemExit('Native pause was not confirmed')
+numer, denom = samples[0]['timebaseNumer'], samples[0]['timebaseDenom']
+def nanos(ticks):
+    return ticks * numer // denom
+background, foreground = samples[1:3]
+delay_ns = nanos(foreground['afterTicks'] - foreground['callbackTicks'])
+elapsed_ns = nanos(foreground['callbackTicks'] - background['afterTicks'])
+allowance_us = (delay_ns * 3 + 999) // 1000
+if (delay_ns > 250_000_000 or elapsed_ns <= 2_000_000_000 or
+        foreground['positionUs'] - background['positionUs'] <= 2_000_000 + allowance_us):
+    raise SystemExit('Native background playback progress was not proven')
+paused, still_paused, resumed, progressed = samples[4:]
+if (nanos(still_paused['beforeTicks'] - paused['afterTicks']) < 2_000_000_000 or
+        abs(still_paused['positionUs'] - paused['positionUs']) > 100_000):
+    raise SystemExit('Native pause was not stable')
+if progressed['positionUs'] - resumed['positionUs'] <= 200_000:
+    raise SystemExit('Native playback did not advance after direct resume')
+PY
+}
+
+main() {
+mkdir -p build/screenshots
+: > build/screenshots/flutter-run.log
+trap 'collect_simulator_diagnostics failure' ERR
+if ! command -v xcrun >/dev/null 2>&1; then
+  echo "xcrun is required for iOS simulator validation" >&2
+  return 1
+fi
 DEVICE_ID="${IOS_DEVICE_ID:-$(resolve_simulator)}"
 xcrun simctl shutdown "$DEVICE_ID" >/dev/null 2>&1 || true
 xcrun simctl erase "$DEVICE_ID"
 xcrun simctl boot "$DEVICE_ID" >/dev/null 2>&1 || true
 xcrun simctl bootstatus "$DEVICE_ID" -b
 
-if ! run_flutter_drive_logged 600 write \
+rm -f build/screenshots/integration_response_data.json
+if run_flutter_drive_logged 600 write \
   flutter drive \
     --driver=test_driver/integration_test.dart \
     --target=integration_test/emulator_flow_test.dart \
     -d "$DEVICE_ID" \
     --dart-define=JRI_EXPORT_TTS_WAV=true \
     --dart-define=JRI_ENABLE_IMPORT_PATH_DIALOG=true; then
+  :
+else
+  status=$?
+  if [ "$status" -eq 125 ]; then
+    echo "Short-flow process group cleanup failed; refusing retry" >&2
+    return 125
+  fi
   collect_simulator_diagnostics short-flow-retry
   xcrun simctl terminate "$DEVICE_ID" com.example.justReadIt || true
   xcrun simctl uninstall "$DEVICE_ID" com.example.justReadIt || true
+  rm -f build/screenshots/integration_response_data.json
   run_flutter_drive_logged 600 write \
     flutter drive \
       --driver=test_driver/integration_test.dart \
@@ -238,47 +502,28 @@ if ! run_flutter_drive_logged 600 write \
       --dart-define=JRI_EXPORT_TTS_WAV=true \
       --dart-define=JRI_ENABLE_IMPORT_PATH_DIALOG=true
 fi
+validate_short_response
 
 xcrun simctl terminate "$DEVICE_ID" com.example.justReadIt || true
 xcrun simctl uninstall "$DEVICE_ID" com.example.justReadIt || true
 
-if ! run_long_markdown_drive_with_background_controls; then
+if run_long_markdown_drive_with_background_controls; then
+  :
+else
+  status=$?
+  if [ "$status" -eq 125 ]; then
+    echo "Long-flow process group cleanup failed; refusing retry" >&2
+    return 125
+  fi
   collect_simulator_diagnostics long-flow-retry
   xcrun simctl terminate "$DEVICE_ID" com.example.justReadIt || true
   xcrun simctl uninstall "$DEVICE_ID" com.example.justReadIt || true
   run_long_markdown_drive_with_background_controls
 fi
 
-if ! grep -q "JRI_LONG_DOC_FULL_TEXT_PLAYBACK_VALIDATED" build/screenshots/flutter-run.log; then
-  echo "Full long markdown playback was not validated" >&2
-  exit 1
-fi
-if ! grep -q "JRI_LONG_DOC_PLAYBACK_STARTED_AFTER_MS" build/screenshots/flutter-run.log; then
-  echo "Long document playback-start latency was not measured" >&2
-  exit 1
-fi
-for marker in \
-  JRI_BACKGROUND_PLAYBACK_CONTINUED \
-  JRI_BACKGROUND_REMOTE_PAUSE_VALIDATED \
-  JRI_BACKGROUND_REMOTE_PLAY_VALIDATED; do
-  if ! grep -q "$marker" build/screenshots/flutter-run.log; then
-    echo "Background media marker missing: $marker" >&2
-    exit 1
-  fi
-done
-
 if grep -Eiq "Unable to bind to AudioService|PlatformException|MissingPluginException|Failed to lookup symbol|dlopen|Library not loaded|Symbol not found|EXC_BAD_ACCESS|Fatal error|AVAudioSession.*error" build/screenshots/flutter-run.log; then
   echo "Native iOS audio/Rust/plugin error detected in simulator log" >&2
   grep -Ein "Unable to bind to AudioService|PlatformException|MissingPluginException|Failed to lookup symbol|dlopen|Library not loaded|Symbol not found|EXC_BAD_ACCESS|Fatal error|AVAudioSession.*error" build/screenshots/flutter-run.log >&2
-  exit 1
-fi
-
-if ! grep -Eq "JRI_PLAYBACK_STARTED|JRI_PLAYBACK_COMPLETED" build/screenshots/flutter-run.log; then
-  echo "Native media player never proved playback progress" >&2
-  exit 1
-fi
-if ! grep -q "JRI_PLAYBACK_WAV_READY" build/screenshots/flutter-run.log; then
-  echo "Playback-sourced WAV was not exported after native playback" >&2
   exit 1
 fi
 
@@ -325,3 +570,8 @@ if [ -s build/screenshots/background-ios-home.png ]; then
 fi
 
 xcrun simctl io "$DEVICE_ID" screenshot build/screenshots/final-ios-simulator.png || true
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

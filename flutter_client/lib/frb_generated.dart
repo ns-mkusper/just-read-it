@@ -261,10 +261,11 @@ return raw as String; }
 
 @protected AudioChunk dco_decode_audio_chunk(dynamic raw){ // Codec=Dco (DartCObject based), see doc to use other codecs
 final arr = raw as List<dynamic>;
-                if (arr.length != 3) throw Exception('unexpected arr length: expect 3 but see ${arr.length}');
+                if (arr.length != 4) throw Exception('unexpected arr length: expect 4 but see ${arr.length}');
                 return AudioChunk(pcm: dco_decode_list_prim_i_16_strict(arr[0]),
 sampleRate: dco_decode_u_32(arr[1]),
-startTextIdx: dco_decode_usize(arr[2]),); }
+startTextIdx: dco_decode_usize(arr[2]),
+wordTimings: dco_decode_list_word_timing(arr[3]),); }
 
 @protected bool dco_decode_bool(dynamic raw){ // Codec=Dco (DartCObject based), see doc to use other codecs
 return raw as bool; }
@@ -307,6 +308,9 @@ return raw as Int16List; }
 @protected Uint8List dco_decode_list_prim_u_8_strict(dynamic raw){ // Codec=Dco (DartCObject based), see doc to use other codecs
 return raw as Uint8List; }
 
+@protected List<WordTiming> dco_decode_list_word_timing(dynamic raw){ // Codec=Dco (DartCObject based), see doc to use other codecs
+return (raw as List<dynamic>).map(dco_decode_word_timing).toList(); }
+
 @protected String? dco_decode_opt_String(dynamic raw){ // Codec=Dco (DartCObject based), see doc to use other codecs
 return raw == null ? null : dco_decode_String(raw); }
 
@@ -333,6 +337,9 @@ currentModel: dco_decode_String(arr[1]),); }
 @protected int dco_decode_u_32(dynamic raw){ // Codec=Dco (DartCObject based), see doc to use other codecs
 return raw as int; }
 
+@protected BigInt dco_decode_u_64(dynamic raw){ // Codec=Dco (DartCObject based), see doc to use other codecs
+return dcoDecodeU64(raw); }
+
 @protected int dco_decode_u_8(dynamic raw){ // Codec=Dco (DartCObject based), see doc to use other codecs
 return raw as int; }
 
@@ -341,6 +348,14 @@ return; }
 
 @protected BigInt dco_decode_usize(dynamic raw){ // Codec=Dco (DartCObject based), see doc to use other codecs
 return dcoDecodeU64(raw); }
+
+@protected WordTiming dco_decode_word_timing(dynamic raw){ // Codec=Dco (DartCObject based), see doc to use other codecs
+final arr = raw as List<dynamic>;
+                if (arr.length != 4) throw Exception('unexpected arr length: expect 4 but see ${arr.length}');
+                return WordTiming(textStart: dco_decode_u_32(arr[0]),
+textEnd: dco_decode_u_32(arr[1]),
+startMicros: dco_decode_u_64(arr[2]),
+endMicros: dco_decode_u_64(arr[3]),); }
 
 @protected AnyhowException sse_decode_AnyhowException(SseDeserializer deserializer){ // Codec=Sse (Serialization based), see doc to use other codecs
 var inner = sse_decode_String(deserializer);
@@ -363,7 +378,8 @@ var inner = sse_decode_list_prim_u_8_strict(deserializer);
 var var_pcm = sse_decode_list_prim_i_16_strict(deserializer);
 var var_sampleRate = sse_decode_u_32(deserializer);
 var var_startTextIdx = sse_decode_usize(deserializer);
-return AudioChunk(pcm: var_pcm, sampleRate: var_sampleRate, startTextIdx: var_startTextIdx); }
+var var_wordTimings = sse_decode_list_word_timing(deserializer);
+return AudioChunk(pcm: var_pcm, sampleRate: var_sampleRate, startTextIdx: var_startTextIdx, wordTimings: var_wordTimings); }
 
 @protected bool sse_decode_bool(SseDeserializer deserializer){ // Codec=Sse (Serialization based), see doc to use other codecs
 return deserializer.buffer.getUint8() != 0; }
@@ -407,6 +423,14 @@ var len_ = sse_decode_i_32(deserializer);
 var len_ = sse_decode_i_32(deserializer);
                 return deserializer.buffer.getUint8List(len_); }
 
+@protected List<WordTiming> sse_decode_list_word_timing(SseDeserializer deserializer){ // Codec=Sse (Serialization based), see doc to use other codecs
+
+        var len_ = sse_decode_i_32(deserializer);
+        var ans_ = <WordTiming>[];
+        for (var idx_ = 0; idx_ < len_; ++idx_) { ans_.add(sse_decode_word_timing(deserializer)); }
+        return ans_;
+         }
+
 @protected String? sse_decode_opt_String(SseDeserializer deserializer){ // Codec=Sse (Serialization based), see doc to use other codecs
 
             if (sse_decode_bool(deserializer)) {
@@ -449,6 +473,9 @@ return TtsState(isPlaying: var_isPlaying, currentModel: var_currentModel); }
 @protected int sse_decode_u_32(SseDeserializer deserializer){ // Codec=Sse (Serialization based), see doc to use other codecs
 return deserializer.buffer.getUint32(); }
 
+@protected BigInt sse_decode_u_64(SseDeserializer deserializer){ // Codec=Sse (Serialization based), see doc to use other codecs
+return deserializer.buffer.getBigUint64(); }
+
 @protected int sse_decode_u_8(SseDeserializer deserializer){ // Codec=Sse (Serialization based), see doc to use other codecs
 return deserializer.buffer.getUint8(); }
 
@@ -457,6 +484,13 @@ return deserializer.buffer.getUint8(); }
 
 @protected BigInt sse_decode_usize(SseDeserializer deserializer){ // Codec=Sse (Serialization based), see doc to use other codecs
 return deserializer.buffer.getBigUint64(); }
+
+@protected WordTiming sse_decode_word_timing(SseDeserializer deserializer){ // Codec=Sse (Serialization based), see doc to use other codecs
+var var_textStart = sse_decode_u_32(deserializer);
+var var_textEnd = sse_decode_u_32(deserializer);
+var var_startMicros = sse_decode_u_64(deserializer);
+var var_endMicros = sse_decode_u_64(deserializer);
+return WordTiming(textStart: var_textStart, textEnd: var_textEnd, startMicros: var_startMicros, endMicros: var_endMicros); }
 
 @protected int sse_decode_i_32(SseDeserializer deserializer){ // Codec=Sse (Serialization based), see doc to use other codecs
 return deserializer.buffer.getInt32(); }
@@ -483,6 +517,7 @@ sse_encode_list_prim_u_8_strict(utf8.encoder.convert(self), serializer); }
 sse_encode_list_prim_i_16_strict(self.pcm, serializer);
 sse_encode_u_32(self.sampleRate, serializer);
 sse_encode_usize(self.startTextIdx, serializer);
+sse_encode_list_word_timing(self.wordTimings, serializer);
  }
 
 @protected void sse_encode_bool(bool self, SseSerializer serializer){ // Codec=Sse (Serialization based), see doc to use other codecs
@@ -524,6 +559,10 @@ sse_encode_i_32(self.length, serializer);
 sse_encode_i_32(self.length, serializer);
                     serializer.buffer.putUint8List(self); }
 
+@protected void sse_encode_list_word_timing(List<WordTiming> self, SseSerializer serializer){ // Codec=Sse (Serialization based), see doc to use other codecs
+sse_encode_i_32(self.length, serializer);
+        for (final item in self) { sse_encode_word_timing(item, serializer); } }
+
 @protected void sse_encode_opt_String(String? self, SseSerializer serializer){ // Codec=Sse (Serialization based), see doc to use other codecs
 
                 sse_encode_bool(self != null, serializer);
@@ -563,6 +602,9 @@ sse_encode_String(self.currentModel, serializer);
 @protected void sse_encode_u_32(int self, SseSerializer serializer){ // Codec=Sse (Serialization based), see doc to use other codecs
 serializer.buffer.putUint32(self); }
 
+@protected void sse_encode_u_64(BigInt self, SseSerializer serializer){ // Codec=Sse (Serialization based), see doc to use other codecs
+serializer.buffer.putBigUint64(self); }
+
 @protected void sse_encode_u_8(int self, SseSerializer serializer){ // Codec=Sse (Serialization based), see doc to use other codecs
 serializer.buffer.putUint8(self); }
 
@@ -571,6 +613,13 @@ serializer.buffer.putUint8(self); }
 
 @protected void sse_encode_usize(BigInt self, SseSerializer serializer){ // Codec=Sse (Serialization based), see doc to use other codecs
 serializer.buffer.putBigUint64(self); }
+
+@protected void sse_encode_word_timing(WordTiming self, SseSerializer serializer){ // Codec=Sse (Serialization based), see doc to use other codecs
+sse_encode_u_32(self.textStart, serializer);
+sse_encode_u_32(self.textEnd, serializer);
+sse_encode_u_64(self.startMicros, serializer);
+sse_encode_u_64(self.endMicros, serializer);
+ }
 
 @protected void sse_encode_i_32(int self, SseSerializer serializer){ // Codec=Sse (Serialization based), see doc to use other codecs
 serializer.buffer.putInt32(self); }

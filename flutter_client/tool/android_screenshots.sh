@@ -123,12 +123,42 @@ run_long_markdown_drive_with_background_controls
 
 flutter drive \
   --driver=test_driver/integration_test.dart \
+  --target=integration_test/android_timing_test.dart \
+  -d emulator-5554 \
+  >> build/screenshots/flutter-run.log 2>&1
+
+flutter drive \
+  --driver=test_driver/integration_test.dart \
   --target=integration_test/word_seek_highlight_test.dart \
   -d emulator-5554 \
   >> build/screenshots/flutter-run.log 2>&1
 
 if ! grep -q "JRI_WORD_SEEK_HIGHLIGHT_VALIDATED" build/screenshots/flutter-run.log; then
   echo "Word tap seek/highlight emulator validation did not complete" >&2
+  exit 1
+fi
+
+flutter drive \
+  --driver=test_driver/integration_test.dart \
+  --target=integration_test/flite_fidelity_test.dart \
+  -d emulator-5554 \
+  >> build/screenshots/flutter-run.log 2>&1
+
+for marker in JRI_FLITE_FIDELITY_VALIDATED JRI_FLITE_LATER_CHUNK_SEEK_VALIDATED JRI_FLITE_CHUNK_TRANSITION_VALIDATED; do
+  if ! grep -q "$marker" build/screenshots/flutter-run.log; then
+    echo "Real Flite validation marker missing: $marker" >&2
+    exit 1
+  fi
+done
+
+flutter drive \
+  --driver=test_driver/integration_test.dart \
+  --target=integration_test/stop_reset_test.dart \
+  -d emulator-5554 \
+  >> build/screenshots/flutter-run.log 2>&1
+
+if ! grep -q "JRI_DOUBLE_STOP_RESUME_VALIDATED" build/screenshots/flutter-run.log; then
+  echo "Double Stop and resume validation did not complete" >&2
   exit 1
 fi
 

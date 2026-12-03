@@ -283,10 +283,12 @@ impl SseDecode for crate::api::AudioChunk {
         let mut var_pcm = <Vec<i16>>::sse_decode(deserializer);
         let mut var_sampleRate = <u32>::sse_decode(deserializer);
         let mut var_startTextIdx = <usize>::sse_decode(deserializer);
+        let mut var_wordTimings = <Vec<crate::api::WordTiming>>::sse_decode(deserializer);
         return crate::api::AudioChunk {
             pcm: var_pcm,
             sample_rate: var_sampleRate,
             start_text_idx: var_startTextIdx,
+            word_timings: var_wordTimings,
         };
     }
 }
@@ -373,6 +375,18 @@ impl SseDecode for Vec<u8> {
     }
 }
 
+impl SseDecode for Vec<crate::api::WordTiming> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = vec![];
+        for idx_ in 0..len_ {
+            ans_.push(<crate::api::WordTiming>::sse_decode(deserializer));
+        }
+        return ans_;
+    }
+}
+
 impl SseDecode for Option<String> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -441,6 +455,13 @@ impl SseDecode for u32 {
     }
 }
 
+impl SseDecode for u64 {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        deserializer.cursor.read_u64::<NativeEndian>().unwrap()
+    }
+}
+
 impl SseDecode for u8 {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -457,6 +478,22 @@ impl SseDecode for usize {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         deserializer.cursor.read_u64::<NativeEndian>().unwrap() as _
+    }
+}
+
+impl SseDecode for crate::api::WordTiming {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_textStart = <u32>::sse_decode(deserializer);
+        let mut var_textEnd = <u32>::sse_decode(deserializer);
+        let mut var_startMicros = <u64>::sse_decode(deserializer);
+        let mut var_endMicros = <u64>::sse_decode(deserializer);
+        return crate::api::WordTiming {
+            text_start: var_textStart,
+            text_end: var_textEnd,
+            start_micros: var_startMicros,
+            end_micros: var_endMicros,
+        };
     }
 }
 
@@ -524,6 +561,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::AudioChunk {
             self.pcm.into_into_dart().into_dart(),
             self.sample_rate.into_into_dart().into_dart(),
             self.start_text_idx.into_into_dart().into_dart(),
+            self.word_timings.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -612,6 +650,24 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::TtsState> for crate::api::Tts
         self
     }
 }
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::WordTiming {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.text_start.into_into_dart().into_dart(),
+            self.text_end.into_into_dart().into_dart(),
+            self.start_micros.into_into_dart().into_dart(),
+            self.end_micros.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::api::WordTiming {}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::WordTiming> for crate::api::WordTiming {
+    fn into_into_dart(self) -> crate::api::WordTiming {
+        self
+    }
+}
 
 impl SseEncode for flutter_rust_bridge::for_generated::anyhow::Error {
     // Codec=Sse (Serialization based), see doc to use other codecs
@@ -665,6 +721,7 @@ impl SseEncode for crate::api::AudioChunk {
         <Vec<i16>>::sse_encode(self.pcm, serializer);
         <u32>::sse_encode(self.sample_rate, serializer);
         <usize>::sse_encode(self.start_text_idx, serializer);
+        <Vec<crate::api::WordTiming>>::sse_encode(self.word_timings, serializer);
     }
 }
 
@@ -739,6 +796,16 @@ impl SseEncode for Vec<u8> {
     }
 }
 
+impl SseEncode for Vec<crate::api::WordTiming> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::api::WordTiming>::sse_encode(item, serializer);
+        }
+    }
+}
+
 impl SseEncode for Option<String> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -794,6 +861,13 @@ impl SseEncode for u32 {
     }
 }
 
+impl SseEncode for u64 {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        serializer.cursor.write_u64::<NativeEndian>(self).unwrap();
+    }
+}
+
 impl SseEncode for u8 {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -813,6 +887,16 @@ impl SseEncode for usize {
             .cursor
             .write_u64::<NativeEndian>(self as _)
             .unwrap();
+    }
+}
+
+impl SseEncode for crate::api::WordTiming {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <u32>::sse_encode(self.text_start, serializer);
+        <u32>::sse_encode(self.text_end, serializer);
+        <u64>::sse_encode(self.start_micros, serializer);
+        <u64>::sse_encode(self.end_micros, serializer);
     }
 }
 

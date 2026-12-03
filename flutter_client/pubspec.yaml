@@ -5,17 +5,19 @@ version: 0.1.0
 
 environment:
   sdk: '>=3.3.0 <4.0.0'
-  flutter: '>=3.19.0'
+  flutter: '>=3.47.0'
 
 dependencies:
   flutter:
     sdk: flutter
+  material_ui: ^1.12.0
   flutter_rust_bridge: 2.11.1
   flutter_riverpod: ^2.4.0
   riverpod_annotation: ^2.3.0
   audio_service: ^0.18.12
   audio_session: ^0.1.25
-  just_audio: ^0.9.36
+  just_audio:
+    path: vendor/just_audio
   freezed_annotation: ^2.4.1
   json_annotation: ^4.9.0
   collection: ^1.18.0

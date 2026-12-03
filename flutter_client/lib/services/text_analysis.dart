@@ -1,5 +1,7 @@
 import 'dart:math';
 
+import 'package:flutter/services.dart';
+
 /// Represents the character range for a single word token.
 class TextWordBoundary {
   const TextWordBoundary({
@@ -26,6 +28,7 @@ class WordCue {
     required this.start,
     required this.end,
     this.chunkIndex = 0,
+    this.hasSourceTiming = false,
     Duration? localStart,
     Duration? localEnd,
   })  : localStart = localStart ?? start,
@@ -38,9 +41,299 @@ class WordCue {
   final Duration localStart;
   final Duration localEnd;
 
+  /// Whether the start came from synthesis rather than an estimate.
+  final bool hasSourceTiming;
+
   bool contains(Duration position) {
     return position >= start && position < end;
   }
+}
+
+class SpokenWordTiming {
+  const SpokenWordTiming({
+    required this.textStart,
+    required this.textEnd,
+    required this.start,
+    required this.end,
+    this.hasReliableEnd = true,
+  });
+
+  final int textStart;
+  final int textEnd;
+
+  /// Source-reported onset, independent of whether an end is known.
+  final Duration start;
+
+  /// The source interval end, or a measured upper bound when the end is unknown.
+  final Duration end;
+
+  /// Whether [end] can be used as the end of an active highlight.
+  final bool hasReliableEnd;
+}
+
+/// Exact text offsets and source timings for one queued synthesis request.
+class SourceTimingChunk {
+  SourceTimingChunk({
+    required this.textStart,
+    required this.textLength,
+    List<SpokenWordTiming> timings = const [],
+  }) : timings = List.unmodifiable(timings);
+
+  final int textStart;
+  final int textLength;
+  final List<SpokenWordTiming> timings;
+}
+
+/// Reject ambiguous or malformed source sequences rather than guessing.
+List<SpokenWordTiming> validatedSourceTimings({
+  required String text,
+  required Duration duration,
+  required List<SpokenWordTiming> timings,
+}) {
+  var previousTextEnd = 0;
+  var previousEnd = Duration.zero;
+  for (final timing in timings) {
+    if (timing.textStart < previousTextEnd ||
+        timing.textEnd <= timing.textStart ||
+        timing.textEnd > text.length ||
+        _splitsUtf16Pair(text, timing.textStart) ||
+        _splitsUtf16Pair(text, timing.textEnd) ||
+        timing.start < previousEnd ||
+        timing.end <= timing.start ||
+        timing.end > duration) {
+      return const [];
+    }
+    previousTextEnd = timing.textEnd;
+    previousEnd = timing.end;
+  }
+  return List.unmodifiable(timings);
+}
+
+bool _splitsUtf16Pair(String text, int offset) {
+  if (offset <= 0 || offset >= text.length) return false;
+  final before = text.codeUnitAt(offset - 1);
+  final after = text.codeUnitAt(offset);
+  return before >= 0xd800 &&
+      before <= 0xdbff &&
+      after >= 0xdc00 &&
+      after <= 0xdfff;
+}
+
+/// The source range active at this chunk-local position, or null when no
+/// reliable highlight interval covers it.
+TextRange? sourceRangeAtPosition(SourceTimingChunk chunk, Duration position) {
+  var low = 0;
+  var high = chunk.timings.length;
+  while (low < high) {
+    final mid = (low + high) ~/ 2;
+    if (chunk.timings[mid].start <= position) {
+      low = mid + 1;
+    } else {
+      high = mid;
+    }
+  }
+  if (low == 0) return null;
+  final timing = chunk.timings[low - 1];
+  if (!timing.hasReliableEnd || position >= timing.end) return null;
+  return TextRange(
+      start: chunk.textStart + timing.textStart,
+      end: chunk.textStart + timing.textEnd);
+}
+
+/// Returns the source range with the latest start at or before [position].
+///
+/// Timings must be ordered and validated. Ends do not affect this lookup; the
+/// caller handles stop, seek, and chunk changes.
+TextRange? sourceRangeAtOrBeforePosition(
+    SourceTimingChunk chunk, Duration position) {
+  var low = 0;
+  var high = chunk.timings.length;
+  while (low < high) {
+    final mid = (low + high) ~/ 2;
+    if (chunk.timings[mid].start <= position) {
+      low = mid + 1;
+    } else {
+      high = mid;
+    }
+  }
+  if (low == 0) return null;
+  final timing = chunk.timings[low - 1];
+  return TextRange(
+      start: chunk.textStart + timing.textStart,
+      end: chunk.textStart + timing.textEnd);
+}
+
+int? firstWordForSourceRange(TextRange range, List<TextWordBoundary> words) {
+  var low = 0;
+  var high = words.length;
+  while (low < high) {
+    final mid = (low + high) ~/ 2;
+    if (words[mid].end <= range.start) {
+      low = mid + 1;
+    } else {
+      high = mid;
+    }
+  }
+  return low < words.length && words[low].start < range.end ? low : null;
+}
+
+/// A tap is seekable only when one source range covers the whole display word.
+/// The onset remains seekable even if the end of the interval is unknown.
+SpokenWordTiming? sourceTimingForWord(
+    SourceTimingChunk chunk, TextWordBoundary word) {
+  final start = word.start - chunk.textStart;
+  final end = word.end - chunk.textStart;
+  SpokenWordTiming? match;
+  for (final timing in chunk.timings) {
+    if (timing.textStart <= start && timing.textEnd >= end) {
+      if (match != null) return null;
+      match = timing;
+    }
+  }
+  return match;
+}
+
+/// Replaces estimated cues with ordered timings from the synthesized audio.
+/// With [allowPartial], missing starts are interpolated between source anchors
+/// and chunk boundaries; those starts remain estimates.
+List<WordCue> alignChunkWordCues({
+  required List<WordCue> cues,
+  required List<String> chunks,
+  required List<List<SpokenWordTiming>> timings,
+  bool allowPartial = false,
+}) {
+  final result = List<WordCue>.of(cues);
+  final cuesByChunk = <int, List<WordCue>>{};
+  for (final cue in cues) {
+    cuesByChunk.putIfAbsent(cue.chunkIndex, () => []).add(cue);
+  }
+  for (var chunkIndex = 0;
+      chunkIndex < chunks.length && chunkIndex < timings.length;
+      chunkIndex++) {
+    final chunkCues = cuesByChunk[chunkIndex] ?? const <WordCue>[];
+    final boundaries = computeWordBoundaries(chunks[chunkIndex]);
+    if (chunkCues.isEmpty || chunkCues.length != boundaries.length) continue;
+    final starts = List<Duration?>.filled(boundaries.length, null);
+    var valid = true;
+    if (allowPartial) {
+      for (final timing in timings[chunkIndex]) {
+        if (timing.textStart < 0 ||
+            timing.textEnd <= timing.textStart ||
+            timing.textEnd > chunks[chunkIndex].length ||
+            timing.end <= timing.start ||
+            timing.end > chunkCues.last.localEnd) {
+          valid = false;
+          break;
+        }
+        final matches = <int>[
+          for (var i = 0; i < boundaries.length; i++)
+            if (timing.textStart < boundaries[i].end &&
+                timing.textEnd > boundaries[i].start)
+              i,
+        ];
+        if (matches.length != 1 || starts[matches.single] != null) {
+          valid = false;
+          break;
+        }
+        starts[matches.single] = timing.start;
+      }
+    } else {
+      for (var i = 0; i < boundaries.length; i++) {
+        final boundary = boundaries[i];
+        final matches = timings[chunkIndex].where((timing) =>
+            timing.textStart < boundary.end && timing.textEnd > boundary.start);
+        if (matches.isEmpty) break;
+        starts[i] = matches.first.start;
+      }
+    }
+    if (!valid ||
+        starts.every((start) => start == null) ||
+        (!allowPartial && starts.any((start) => start == null))) {
+      continue;
+    }
+    final sourceStarts = starts.map((start) => start != null).toList();
+    Duration? lastAnchor;
+    for (final start in starts) {
+      if (start == null) continue;
+      if (start < Duration.zero ||
+          start >= chunkCues.last.localEnd ||
+          (lastAnchor != null && start <= lastAnchor)) {
+        valid = false;
+        break;
+      }
+      lastAnchor = start;
+    }
+    if (!valid) continue;
+
+    // Fill each run between anchors. Before the first anchor, start at zero;
+    // after the last one, use the chunk end as the right-hand boundary.
+    var leftIndex = -1;
+    var leftMicros = 0;
+    for (var rightIndex = 0; rightIndex <= starts.length; rightIndex++) {
+      if (rightIndex < starts.length && starts[rightIndex] == null) continue;
+      final rightMicros = rightIndex == starts.length
+          ? chunkCues.last.localEnd.inMicroseconds
+          : starts[rightIndex]!.inMicroseconds;
+      final firstMissing = leftIndex + 1;
+      final missing = rightIndex - firstMissing;
+      if (missing > 0) {
+        final intervals = leftIndex < 0 ? missing : missing + 1;
+        final available = rightMicros - leftMicros;
+        if (available < intervals) {
+          valid = false;
+          break;
+        }
+        for (var j = 0; j < missing; j++) {
+          final step = leftIndex < 0 ? j : j + 1;
+          starts[firstMissing + j] = Duration(
+            microseconds: leftMicros + available * step ~/ intervals,
+          );
+        }
+      }
+      leftIndex = rightIndex;
+      leftMicros = rightMicros;
+    }
+    if (!valid) continue;
+    for (var i = 0; i < starts.length; i++) {
+      if (starts[i] == null ||
+          starts[i]! < Duration.zero ||
+          starts[i]! >= chunkCues.last.localEnd ||
+          (i > 0 && starts[i]! <= starts[i - 1]!)) {
+        valid = false;
+        break;
+      }
+    }
+    if (!valid) continue;
+    final globalOffset = chunkCues.first.start - chunkCues.first.localStart;
+    for (var i = 0; i < chunkCues.length; i++) {
+      final previous = chunkCues[i];
+      final end =
+          i + 1 < starts.length ? starts[i + 1]! : chunkCues.last.localEnd;
+      result[previous.wordIndex] = WordCue(
+        wordIndex: previous.wordIndex,
+        chunkIndex: chunkIndex,
+        start: globalOffset + starts[i]!,
+        end: globalOffset + end,
+        localStart: starts[i],
+        localEnd: end,
+        hasSourceTiming: sourceStarts[i],
+      );
+    }
+  }
+  return result;
+}
+
+/// A chunk is fully source-timed only if every one of its cues has an anchor.
+Set<int> fullySourceTimedChunks(List<WordCue> cues) {
+  final complete = <int, bool>{};
+  for (final cue in cues) {
+    complete[cue.chunkIndex] =
+        (complete[cue.chunkIndex] ?? true) && cue.hasSourceTiming;
+  }
+  return {
+    for (final entry in complete.entries)
+      if (entry.value) entry.key
+  };
 }
 
 /// A seek target that can be passed directly to the audio layer.
@@ -52,42 +345,56 @@ class WordSeekTarget {
 }
 
 List<TextWordBoundary> computeWordBoundaries(String text) {
-  final matches = RegExp(r'\S+').allMatches(text);
-  if (matches.isEmpty) {
-    return const [];
+  final length = text.length;
+  var offset = 0;
+  while (offset < length && _isTokenWhitespace(text.codeUnitAt(offset))) {
+    offset++;
   }
+  if (offset == length) return const [];
+
   final boundaries = <TextWordBoundary>[];
-  var index = 0;
-  for (final match in matches) {
-    final speechRange = _speechTokenRange(text, match.start, match.end);
-    if (speechRange == null) continue;
-    boundaries.add(
-      TextWordBoundary(
-        index: index++,
-        start: speechRange.start,
-        end: speechRange.end,
-      ),
-    );
+  while (offset < length) {
+    var start = offset;
+    while (offset < length && !_isTokenWhitespace(text.codeUnitAt(offset))) {
+      offset++;
+    }
+    var end = offset;
+    // All recognized speech characters are single UTF-16 code units. Scanning
+    // only the token edges preserves internal punctuation without allocating a
+    // substring or decoding every rune.
+    while (start < end && !_isSpeechRune(text.codeUnitAt(start))) {
+      start++;
+    }
+    if (start < end) {
+      while (!_isSpeechRune(text.codeUnitAt(end - 1))) {
+        end--;
+      }
+      boundaries.add(
+        TextWordBoundary(index: boundaries.length, start: start, end: end),
+      );
+    }
+    while (offset < length && _isTokenWhitespace(text.codeUnitAt(offset))) {
+      offset++;
+    }
   }
   return boundaries;
 }
 
-({int start, int end})? _speechTokenRange(String text, int start, int end) {
-  int? speechStart;
-  int? speechEnd;
-  var offset = start;
-  for (final rune in text.substring(start, end).runes) {
-    final width = rune > 0xffff ? 2 : 1;
-    if (_isSpeechRune(rune)) {
-      speechStart ??= offset;
-      speechEnd = offset + width;
-    }
-    offset += width;
+// ECMAScript whitespace, matching the previous RegExp(r'\S+') tokenizer.
+bool _isTokenWhitespace(int codeUnit) {
+  if (codeUnit <= 0x20) {
+    return codeUnit == 0x20 || (codeUnit >= 0x09 && codeUnit <= 0x0d);
   }
-
-  return speechStart != null && speechEnd != null
-      ? (start: speechStart, end: speechEnd)
-      : null;
+  if (codeUnit < 0x00a0) return false;
+  return codeUnit == 0x00a0 ||
+      codeUnit == 0x1680 ||
+      (codeUnit >= 0x2000 && codeUnit <= 0x200a) ||
+      codeUnit == 0x2028 ||
+      codeUnit == 0x2029 ||
+      codeUnit == 0x202f ||
+      codeUnit == 0x205f ||
+      codeUnit == 0x3000 ||
+      codeUnit == 0xfeff;
 }
 
 bool _isSpeechRune(int rune) {
@@ -243,19 +550,48 @@ int wordIndexForChunkPosition({
   if (cues.isEmpty) {
     return 0;
   }
-  final chunkCues = cues.where((cue) => cue.chunkIndex == chunkIndex).toList();
-  if (chunkCues.isEmpty) {
+  // Cues are ordered by chunk and then by local position. Avoid scanning and
+  // allocating a list of every cue on each playback-position update.
+  var low = 0;
+  var high = cues.length;
+  while (low < high) {
+    final mid = low + ((high - low) >> 1);
+    if (cues[mid].chunkIndex < chunkIndex) {
+      low = mid + 1;
+    } else {
+      high = mid;
+    }
+  }
+  final first = low;
+  if (first == cues.length || cues[first].chunkIndex != chunkIndex) {
     return wordIndexForPosition(position, cues);
   }
-  for (final cue in chunkCues) {
-    if (position >= cue.localStart && position < cue.localEnd) {
+  high = cues.length;
+  while (low < high) {
+    final mid = low + ((high - low) >> 1);
+    if (cues[mid].chunkIndex <= chunkIndex) {
+      low = mid + 1;
+    } else {
+      high = mid;
+    }
+  }
+  final last = low - 1;
+  low = first;
+  high = last;
+  while (low <= high) {
+    final mid = low + ((high - low) >> 1);
+    final cue = cues[mid];
+    if (position < cue.localStart) {
+      high = mid - 1;
+    } else if (position >= cue.localEnd) {
+      low = mid + 1;
+    } else {
       return cue.wordIndex;
     }
   }
-  if (position < chunkCues.first.localStart) {
-    return chunkCues.first.wordIndex;
-  }
-  return chunkCues.last.wordIndex;
+  return position < cues[first].localStart
+      ? cues[first].wordIndex
+      : cues[last].wordIndex;
 }
 
 WordSeekTarget? seekTargetForWord(int wordIndex, List<WordCue> cues) {

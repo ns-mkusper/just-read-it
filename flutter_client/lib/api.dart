@@ -9,8 +9,8 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 part 'api.freezed.dart';
 
-            // These functions are ignored because they are not marked as `pub`: `backend_model_path`, `dispatch_frames`, `resolve_engine`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
+            // These functions are ignored because they are not marked as `pub`: `backend_model_path`, `dispatch_frames`, `frame_to_chunk`, `resolve_engine`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 
 
             Future<void>  initRegistry({required EngineRegistryHandle handle }) => TtsBridge.instance.api.crateApiInitRegistry(handle: handle);
@@ -27,15 +27,16 @@ Stream<AudioChunk>  streamAudio({required String text , required EngineRequest r
                 final Int16List pcm;
 final int sampleRate;
 final BigInt startTextIdx;
+final List<WordTiming> wordTimings;
 
-                const AudioChunk({required this.pcm ,required this.sampleRate ,required this.startTextIdx ,});
+                const AudioChunk({required this.pcm ,required this.sampleRate ,required this.startTextIdx ,required this.wordTimings ,});
 
                 
                 
 
                 
         @override
-        int get hashCode => pcm.hashCode^sampleRate.hashCode^startTextIdx.hashCode;
+        int get hashCode => pcm.hashCode^sampleRate.hashCode^startTextIdx.hashCode^wordTimings.hashCode;
         
 
                 
@@ -44,7 +45,7 @@ final BigInt startTextIdx;
             identical(this, other) ||
             other is AudioChunk &&
                 runtimeType == other.runtimeType
-                && pcm == other.pcm&& sampleRate == other.sampleRate&& startTextIdx == other.startTextIdx;
+                && pcm == other.pcm&& sampleRate == other.sampleRate&& startTextIdx == other.startTextIdx&& wordTimings == other.wordTimings;
         
             }
 
@@ -134,4 +135,24 @@ final String currentModel;
                 && isPlaying == other.isPlaying&& currentModel == other.currentModel;
         
             }
+
+/// A token's UTF-16 input range and source-audio timing, relative to the full synthesis result.
+class WordTiming {
+  final int textStart;
+  final int textEnd;
+  final BigInt startMicros;
+  final BigInt endMicros;
+
+  const WordTiming({required this.textStart, required this.textEnd, required this.startMicros, required this.endMicros});
+
+  @override
+  int get hashCode => textStart.hashCode ^ textEnd.hashCode ^ startMicros.hashCode ^ endMicros.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is WordTiming && runtimeType == other.runtimeType &&
+          textStart == other.textStart && textEnd == other.textEnd &&
+          startMicros == other.startMicros && endMicros == other.endMicros;
+}
             

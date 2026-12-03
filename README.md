@@ -21,6 +21,7 @@ just-read-it/
 
 Further technical notes:
 
+- [Intended reader behavior](docs/intended-behavior.md)
 - [Runtime pipeline](docs/runtime-pipeline.md)
 - [Validation guide](docs/validation.md)
 - [Release workflow](docs/releases.md)
