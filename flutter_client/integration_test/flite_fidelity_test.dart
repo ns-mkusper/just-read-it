@@ -294,6 +294,8 @@ void main() {
     expect(() => _expectTrackingResult(trace, lateMedian, 1.0, log: lines.add),
         throwsA(isA<TestFailure>()));
     expect(lines.first, contains('JRI_FLITE_TRACKING_FAILURE speed=1.0'));
+    expect(lines, contains(contains('JRI_FLITE_TRACKING_SAMPLE')));
+    expect(lines, contains(contains('offsetMs=25.0')));
   });
 
   testWidgets(
@@ -616,6 +618,11 @@ void _expectTrackingResult(
   } catch (error, stack) {
     final write = log ?? debugPrintSynchronously;
     write('JRI_FLITE_TRACKING_FAILURE speed=$speed dropped=${trace.dropped}');
+    for (final sample in result.samples) {
+      write('JRI_FLITE_TRACKING_SAMPLE chunk=${sample.chunkIndex} '
+          'range=${sample.range.start}:${sample.range.end} '
+          'offsetMs=${sample.offsetMs}');
+    }
     for (final entry in trace.entries) {
       write('JRI_FLITE_TRACKING_TRACE '
           'seq=${entry.sequence} tUs=${entry.time.inMicroseconds} '
