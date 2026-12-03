@@ -316,6 +316,7 @@ run_long_markdown_drive_with_background_controls() {
     --dart-define=JRI_EXPECTED_LONG_DOC_VOICE_LABEL='Motorola Male (Flite)' \
     --dart-define=JRI_ENABLE_IMPORT_PATH_DIALOG=true \
     --dart-define=JRI_VALIDATE_BACKGROUND_MEDIA=true \
+    --dart-define=JRI_CI_MAX_QUEUED_AHEAD=1 \
     --dart-define=JRI_BACKGROUND_MEDIA_EXTERNAL_CONTROLS=false \
     --dart-define=JRI_IOS_BACKGROUND_TOKEN="$token" &
   local drive_pid=$!
@@ -332,7 +333,7 @@ run_long_markdown_drive_with_background_controls() {
     terminate_background_drive "$drive_pid" || return 125
     return 1
   fi
-  for _ in {1..8}; do
+  for _ in {1..9}; do
     if ! kill -0 "$drive_pid" 2>/dev/null; then
       echo "Flutter drive exited while app was backgrounded" >&2
       terminate_background_drive "$drive_pid" || return 125
@@ -393,6 +394,15 @@ if (data.get('validatedPlaybackSource') is not True
         or proof.get('lifecyclePausedAndResumed') is not True
         or proof.get('pauseAndResumeValidated') is not True):
     raise SystemExit('Long flow did not provide matching playback and lifecycle proof')
+initial = data.get('longMarkdownInitialPlayback')
+selected = data.get('longMarkdownPlaybackProof')
+if (not isinstance(initial, dict) or not isinstance(selected, dict) or
+        type(initial.get('generation')) is not int or initial['generation'] < 0 or
+        initial.get('index') != 0 or type(initial.get('positionUs')) is not int or
+        initial['positionUs'] < 0 or initial.get('observation') != 'first-native-playing-observation' or
+        type(selected.get('generation')) is not int or selected['generation'] != initial['generation'] or
+        type(selected.get('index')) is not int or selected['index'] < 1):
+    raise SystemExit('Missing or mismatched initial and selected playback identity')
 for key in ('startMs', 'afterBackgroundMs', 'backgroundPositionMs', 'foregroundPositionMs',
             'pausedMs', 'stillPausedMs', 'resumedMs', 'resumedProgressMs'):
     if type(proof.get(key)) is not int or proof[key] < 0:
@@ -436,6 +446,8 @@ for i, (sample, event) in enumerate(zip(samples, events)):
         if (type(callback) is not int or callback < samples[i-1]['afterTicks'] or
                 callback > sample['beforeTicks']):
             raise SystemExit('Invalid native lifecycle callback bounds')
+if samples[0]['index'] != selected['index']:
+    raise SystemExit('Native lifecycle item differs from the selected WAV')
 for sample in samples[:4] + samples[6:]:
     if sample['timeControlStatus'] != 2 or sample['rate'] <= 0:
         raise SystemExit('Native playback was not playing')
@@ -449,7 +461,7 @@ background, foreground = samples[1:3]
 delay_ns = nanos(foreground['afterTicks'] - foreground['callbackTicks'])
 elapsed_ns = nanos(foreground['callbackTicks'] - background['afterTicks'])
 allowance_us = (delay_ns * 3 + 999) // 1000
-if (delay_ns > 250_000_000 or elapsed_ns <= 2_000_000_000 or
+if (delay_ns > 250_000_000 or elapsed_ns < 8_000_000_000 or
         foreground['positionUs'] - background['positionUs'] <= 2_000_000 + allowance_us):
     raise SystemExit('Native background playback progress was not proven')
 paused, still_paused, resumed, progressed = samples[4:]
