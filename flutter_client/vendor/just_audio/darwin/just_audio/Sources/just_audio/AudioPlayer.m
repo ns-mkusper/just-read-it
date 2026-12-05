@@ -509,6 +509,9 @@
     @synchronized (self) {
         if (_ciToken && generation == _ciRecorderGeneration &&
             item == _ciItem && notification.object == item) {
+            NSLog(@"JRI_CI_TIME_JUMP positionMs=%.1f rate=%.2f status=%ld",
+                  CMTimeGetSeconds(item.currentTime) * 1000.0, _player.rate,
+                  (long)_player.timeControlStatus);
             _ciFailure = @"time_jump";
         }
     }
