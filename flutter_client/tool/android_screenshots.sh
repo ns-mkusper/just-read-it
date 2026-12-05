@@ -124,12 +124,14 @@ run_long_markdown_drive_with_background_controls
 flutter drive \
   --driver=test_driver/integration_test.dart \
   --target=integration_test/android_timing_test.dart \
+  --profile \
   -d emulator-5554 \
   >> build/screenshots/flutter-run.log 2>&1
 
 flutter drive \
   --driver=test_driver/integration_test.dart \
   --target=integration_test/word_seek_highlight_test.dart \
+  --profile \
   -d emulator-5554 \
   >> build/screenshots/flutter-run.log 2>&1
 
@@ -141,6 +143,7 @@ fi
 flutter drive \
   --driver=test_driver/integration_test.dart \
   --target=integration_test/flite_fidelity_test.dart \
+  --profile \
   -d emulator-5554 \
   >> build/screenshots/flutter-run.log 2>&1
 
@@ -154,6 +157,7 @@ done
 flutter drive \
   --driver=test_driver/integration_test.dart \
   --target=integration_test/stop_reset_test.dart \
+  --profile \
   -d emulator-5554 \
   >> build/screenshots/flutter-run.log 2>&1
 
