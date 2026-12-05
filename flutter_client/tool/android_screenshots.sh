@@ -129,12 +129,14 @@ run_long_markdown_drive_with_background_controls
 flutter drive \
   --driver=test_driver/integration_test.dart \
   --target=integration_test/android_timing_test.dart \
+  --profile \
   -d emulator-5554 \
   >> build/screenshots/flutter-run.log 2>&1
 
 flutter drive \
   --driver=test_driver/integration_test.dart \
   --target=integration_test/word_seek_highlight_test.dart \
+  --profile \
   -d emulator-5554 \
   >> build/screenshots/flutter-run.log 2>&1
 
@@ -146,6 +148,7 @@ fi
 flutter drive \
   --driver=test_driver/integration_test.dart \
   --target=integration_test/flite_fidelity_test.dart \
+  --profile \
   -d emulator-5554 \
   >> build/screenshots/flutter-run.log 2>&1
 
@@ -164,6 +167,7 @@ markdown_trace=build/markdown_flite_timing/trace.json
 if flutter drive \
   --driver=test_driver/markdown_flite_timing.dart \
   --target=integration_test/markdown_flite_timing_test.dart \
+  --profile \
   -d emulator-5554 \
   > "$markdown_log" 2>&1; then
   markdown_status=0
@@ -218,6 +222,7 @@ echo "JRI_MARKDOWN_FLITE_TIMING_VALIDATED" >> build/screenshots/flutter-run.log
 flutter drive \
   --driver=test_driver/integration_test.dart \
   --target=integration_test/stop_reset_test.dart \
+  --profile \
   -d emulator-5554 \
   >> build/screenshots/flutter-run.log 2>&1
 

@@ -229,6 +229,17 @@ jobs:
           java-version: '17'
       - name: Generate Android project
         run: flutter create --platforms=android --project-name just_read_it .
+      - name: Cache Android Gradle dependencies
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+          cache-dependency-path: |
+            flutter_client/android/**/*.gradle*
+            flutter_client/android/**/gradle-wrapper.properties
+            flutter_client/vendor/**/*.gradle*
+            flutter_client/pubspec.lock
       - name: Flutter pub get
         run: flutter pub get
       - name: Configure Android audio service
@@ -304,6 +315,8 @@ jobs:
           target: google_apis
           arch: x86_64
           profile: pixel_6
+          cores: 4
+          ram-size: 4096M
           emulator-boot-timeout: 1200
           disable-animations: false
           working-directory: flutter_client

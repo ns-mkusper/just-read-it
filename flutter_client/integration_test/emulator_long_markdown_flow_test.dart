@@ -856,60 +856,70 @@ Future<IosCiPositionSample> prepareIosPlaybackForRecording({
       }
       await bounded(wait(const Duration(milliseconds: 100)));
     }
-    // Arming itself is not timed out: a late native arm cannot be cancelled.
-    // The host watchdog stops the process if the native channel never returns.
-    final arm = await armProbe();
-    try {
-      if (arm.event != 'arm' ||
-          arm.index != expectedIndex ||
-          arm.position.isNegative ||
-          arm.timebaseNumer <= 0 ||
-          arm.timebaseDenom <= 0 ||
-          arm.afterTicks < arm.beforeTicks ||
-          arm.position > const Duration(seconds: 3)) {
-        throw StateError(
-            'iOS rewind did not reach the first item near its start');
-      }
-      IosCiPositionSample first;
-      do {
-        first = await bounded(readProbe());
-        if (first.event != 'snapshot' ||
-            first.index != expectedIndex ||
-            first.position.isNegative ||
-            first.position > const Duration(seconds: 3) ||
-            first.sequence <= arm.sequence ||
-            first.beforeTicks < arm.afterTicks ||
-            first.afterTicks < first.beforeTicks ||
-            first.timebaseNumer != arm.timebaseNumer ||
-            first.timebaseDenom != arm.timebaseDenom ||
-            !first.rate.isFinite) {
-          throw StateError(
-              'iOS first item advanced before capture preparation');
+    // AVFoundation can post a time jump while playback starts after the
+    // rewind. Re-arm after one; every attempt still needs a jump-free
+    // second of playback before it returns.
+    for (var attempt = 1;; attempt++) {
+      try {
+        // Arming itself is not timed out: a late native arm cannot be cancelled.
+        // The host watchdog stops the process if the native channel never returns.
+        final arm = await armProbe();
+        try {
+          if (arm.event != 'arm' ||
+              arm.index != expectedIndex ||
+              arm.position.isNegative ||
+              arm.timebaseNumer <= 0 ||
+              arm.timebaseDenom <= 0 ||
+              arm.afterTicks < arm.beforeTicks ||
+              arm.position > const Duration(seconds: 3)) {
+            throw StateError(
+                'iOS rewind did not reach the first item near its start');
+          }
+          IosCiPositionSample first;
+          do {
+            first = await bounded(readProbe());
+            if (first.event != 'snapshot' ||
+                first.index != expectedIndex ||
+                first.position.isNegative ||
+                first.position > const Duration(seconds: 3) ||
+                first.sequence <= arm.sequence ||
+                first.beforeTicks < arm.afterTicks ||
+                first.afterTicks < first.beforeTicks ||
+                first.timebaseNumer != arm.timebaseNumer ||
+                first.timebaseDenom != arm.timebaseDenom ||
+                !first.rate.isFinite) {
+              throw StateError(
+                  'iOS first item advanced before capture preparation');
+            }
+            if (first.timeControlStatus != 2 || first.rate <= 0) {
+              await bounded(wait(const Duration(milliseconds: 100)));
+            }
+          } while (first.timeControlStatus != 2 || first.rate <= 0);
+          await bounded(wait(const Duration(seconds: 1)));
+          final next = await bounded(readProbe());
+          if (!playingFirstItem() ||
+              next.event != 'snapshot' ||
+              next.index != expectedIndex ||
+              next.afterTicks < next.beforeTicks ||
+              !next.rate.isFinite ||
+              next.timeControlStatus != 2 ||
+              next.rate <= 0 ||
+              next.position <= first.position + const Duration(milliseconds: 200) ||
+              next.position > const Duration(seconds: 5) ||
+              next.sequence <= first.sequence ||
+              next.beforeTicks < first.afterTicks ||
+              next.timebaseNumer != first.timebaseNumer ||
+              next.timebaseDenom != first.timebaseDenom) {
+            throw StateError('Native iOS playback did not advance after rewind');
+          }
+          return next;
+        } finally {
+          await disarmProbe();
         }
-        if (first.timeControlStatus != 2 || first.rate <= 0) {
-          await bounded(wait(const Duration(milliseconds: 100)));
-        }
-      } while (first.timeControlStatus != 2 || first.rate <= 0);
-      await bounded(wait(const Duration(seconds: 1)));
-      final next = await bounded(readProbe());
-      if (!playingFirstItem() ||
-          next.event != 'snapshot' ||
-          next.index != expectedIndex ||
-          next.afterTicks < next.beforeTicks ||
-          !next.rate.isFinite ||
-          next.timeControlStatus != 2 ||
-          next.rate <= 0 ||
-          next.position <= first.position + const Duration(milliseconds: 200) ||
-          next.position > const Duration(seconds: 5) ||
-          next.sequence <= first.sequence ||
-          next.beforeTicks < first.afterTicks ||
-          next.timebaseNumer != first.timebaseNumer ||
-          next.timebaseDenom != first.timebaseDenom) {
-        throw StateError('Native iOS playback did not advance after rewind');
+      } on PlatformException catch (error) {
+        if (error.message != 'time_jump' || attempt >= 3) rethrow;
+        debugPrint('JRI_IOS_PREPARE_TIME_JUMP attempt=$attempt');
       }
-      return next;
-    } finally {
-      await disarmProbe();
     }
   } finally {
     cancelled = true;

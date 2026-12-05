@@ -3726,6 +3726,149 @@ void main() {
     await tester.pump();
   });
 
+  testWidgets('seek diagnostics report errors and do not cross trace sessions',
+      (tester) async {
+    final player = _FakeAudioPlayerController()..failSeek = true;
+    final handler =
+        TtsAudioHandler(player: player, monotonicNow: () => Duration.zero)
+          ..enableHighlightTrace();
+    final failed = expectLater(
+        handler.seekToWordTarget(const Duration(milliseconds: 100)),
+        throwsStateError);
+    await tester.pump();
+    await failed;
+    expect(
+        handler.highlightTrace.entries
+            .where((entry) => entry.stage.startsWith('word_seek_'))
+            .map((entry) => (entry.stage, entry.reason)),
+        [('word_seek_start', null), ('word_seek_end', 'error')]);
+
+    player.failSeek = false;
+    player.seekGate = Completer<void>();
+    final pending = handler.seekToWordTarget(const Duration(milliseconds: 200));
+    await tester.pump();
+    handler.disableHighlightTrace();
+    handler.enableHighlightTrace();
+    player.seekGate!.complete();
+    await tester.pump();
+    expect(await pending, isTrue);
+    expect(
+        handler.highlightTrace.entries.where((entry) =>
+            entry.stage == 'word_seek_start' || entry.stage == 'word_seek_end'),
+        isEmpty);
+  });
+
+  testWidgets('active backward seek does not fence later native queue samples',
+      (tester) async {
+    final player = _FakeAudioPlayerController();
+    final handler =
+        TtsAudioHandler(player: player, monotonicNow: () => Duration.zero);
+    await handler.playFileQueue(File('/tmp/jri-regression0.wav'),
+        duration: const Duration(seconds: 1), totalDuration: null);
+    await handler.appendFileToQueue(File('/tmp/jri-regression1.wav'));
+    await handler.appendFileToQueue(File('/tmp/jri-regression2.wav'));
+    player.snapshotValue =
+        (position: const Duration(milliseconds: 20), index: 2);
+    final ticks = StreamController<bool>.broadcast(sync: true);
+    final events = <SourcePositionSnapshot?>[];
+    final subscription = handler
+        .sourcePositionEvents(frameTicks: ticks.stream)
+        .map((event) => event.snapshot)
+        .listen(events.add);
+    await tester.pump();
+    final seek = handler.seekToWordTarget(const Duration(milliseconds: 100),
+        chunkIndex: 0);
+    await tester.pump();
+    expect(await seek, isTrue);
+    expect(player.seekCalls.last.index, 0);
+    expect(events.last, player.snapshotValue,
+        reason: 'A fresh actual sample is not blocked by seek direction');
+    for (var index = 0; index < 3; index++) {
+      player.snapshotValue =
+          (position: const Duration(milliseconds: 150), index: index);
+      ticks.add(false);
+      await tester.pump();
+      expect(events.last, player.snapshotValue);
+    }
+    unawaited(subscription.cancel());
+    await tester.pump();
+    await ticks.close();
+  });
+
+  testWidgets('paused cancellation rejects stale callbacks and resamples',
+      (tester) async {
+    final player = _FakeAudioPlayerController()
+      ..snapshotValue = (position: const Duration(milliseconds: 100), index: 0);
+    final handler =
+        TtsAudioHandler(player: player, monotonicNow: () => Duration.zero)
+          ..enableHighlightTrace();
+    final events = <SourcePositionSnapshot?>[];
+    final subscription = handler.sourcePositionSnapshots().listen(events.add);
+    await tester.pump();
+    final stale = Completer<SourcePositionSnapshot?>();
+    player.snapshotQueue.add(stale);
+    final speed = handler.setPlaybackSpeed(1.5);
+    await tester.pump();
+    await speed;
+    player.seekGate = Completer<void>();
+    var cancelled = false;
+    final seek = handler.seekToWordTarget(const Duration(milliseconds: 500),
+        chunkIndex: 0, isCancelled: () => cancelled);
+    await tester.pump();
+    expect(events.last, isNull);
+    cancelled = true;
+    player.seekGate!.complete();
+    await tester.pump();
+    expect(await seek, isFalse);
+    player.snapshotValue =
+        (position: const Duration(milliseconds: 250), index: 0);
+    stale.complete((position: const Duration(milliseconds: 100), index: 0));
+    await tester.pump();
+    expect(events.last, player.snapshotValue);
+    expect(
+        handler.highlightTrace.entries.any((entry) =>
+            entry.stage == 'word_seek_end' && entry.reason == 'rejected'),
+        isTrue);
+    unawaited(subscription.cancel());
+    await tester.pump();
+  });
+
+  testWidgets('appending during a seek keeps later native samples available',
+      (tester) async {
+    final player = _FakeAudioPlayerController();
+    final handler =
+        TtsAudioHandler(player: player, monotonicNow: () => Duration.zero);
+    await handler.playFileQueue(File('/tmp/jri-append-regression0.wav'),
+        duration: const Duration(seconds: 1), totalDuration: null);
+    player.snapshotValue = (position: Duration.zero, index: 0);
+    final ticks = StreamController<bool>.broadcast(sync: true);
+    final events = <SourcePositionSnapshot?>[];
+    final subscription = handler
+        .sourcePositionEvents(frameTicks: ticks.stream)
+        .map((event) => event.snapshot)
+        .listen(events.add);
+    await tester.pump();
+    player.seekGate = Completer<void>();
+    final seek = handler.seekToWordTarget(const Duration(milliseconds: 100),
+        chunkIndex: 0);
+    await tester.pump();
+    final append =
+        handler.appendFileToQueue(File('/tmp/jri-append-regression1.wav'));
+    await tester.pump();
+    player.seekGate!.complete();
+    await tester.pump();
+    expect(await seek, isTrue);
+    await append;
+    player.snapshotValue =
+        (position: const Duration(milliseconds: 10), index: 1);
+    ticks.add(false);
+    await tester.pump();
+    expect(events.last, player.snapshotValue);
+    unawaited(subscription.cancel());
+    await tester.pump();
+    await ticks.close();
+  });
+
   testWidgets('paused native onset-only seek highlights after a fresh sample',
       (tester) async {
     final player = _FakeAudioPlayerController()

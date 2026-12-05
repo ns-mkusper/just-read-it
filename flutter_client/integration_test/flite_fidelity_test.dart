@@ -259,6 +259,45 @@ void main() {
     expect(missing.errors, contains(contains('trace join')));
   });
 
+  test('tracking failures emit the captured trace without suppressing failure',
+      () {
+    final trace = _fixtureTrace(unavailableWhileHeld: true);
+    final valid = _TraceResult()
+      ..observed.addAll(const [
+        TextRange(start: 0, end: 1),
+        TextRange(start: 2, end: 3),
+        TextRange(start: 4, end: 5),
+        TextRange(start: 6, end: 7),
+      ])
+      ..samples.add(const _TraceSample(TextRange(start: 0, end: 1), 0, 5));
+    final lines = <String>[];
+    _expectTrackingResult(trace, valid, 1.0, log: lines.add);
+    expect(lines, isEmpty);
+
+    final invalid = _TraceResult()..errors.add('late highlight');
+    expect(() => _expectTrackingResult(trace, invalid, 1.0, log: lines.add),
+        throwsA(isA<TestFailure>()));
+    expect(lines.first, contains('JRI_FLITE_TRACKING_FAILURE speed=1.0'));
+    expect(lines, contains(contains('stage=source_unavailable')));
+    expect(lines, contains(contains('reason=timeout')));
+
+    lines.clear();
+    final tooFew = _TraceResult();
+    expect(() => _expectTrackingResult(trace, tooFew, 1.0, log: lines.add),
+        throwsA(isA<TestFailure>()));
+    expect(lines.first, contains('JRI_FLITE_TRACKING_FAILURE speed=1.0'));
+
+    lines.clear();
+    final lateMedian = _TraceResult()
+      ..observed.addAll(valid.observed)
+      ..samples.add(const _TraceSample(TextRange(start: 0, end: 1), 0, 25));
+    expect(() => _expectTrackingResult(trace, lateMedian, 1.0, log: lines.add),
+        throwsA(isA<TestFailure>()));
+    expect(lines.first, contains('JRI_FLITE_TRACKING_FAILURE speed=1.0'));
+    expect(lines, contains(contains('JRI_FLITE_TRACKING_SAMPLE')));
+    expect(lines, contains(contains('offsetMs=25.0')));
+  });
+
   testWidgets(
       'internal source-clock: real Flite playback follows source ranges and seeks',
       (tester) async {
@@ -340,12 +379,7 @@ void main() {
             'JRI_FLITE_TRACKING_SPEED_${speed}X_WORDS=${result.observed.length} '
             'reappearances=${result.reappearances} blackouts=${result.blackouts} '
             'source_unavailable=${result.sourceUnavailable} source_gaps=${result.sourceGaps} startup_unavailable=${result.startupUnavailable}');
-        expect(result.errors, isEmpty, reason: result.errors.join('\n'));
-        expect(result.observed.length, greaterThanOrEqualTo(4),
-            reason: 'Expected several source transitions at ${speed}x');
-        _expectInternalClockMedian(
-            result.samples.map((sample) => sample.offsetMs).toList(),
-            'highlight at ${speed}x');
+        _expectTrackingResult(trace, result, speed);
       }
       await handler.hardStop();
       debugPrint('JRI_FLITE_FIDELITY_VALIDATED');
@@ -569,6 +603,40 @@ class _TraceResult {
   var sourceUnavailable = 0;
   var sourceGaps = 0;
   var startupUnavailable = 0;
+}
+
+void _expectTrackingResult(
+    HighlightTraceSnapshot trace, _TraceResult result, double speed,
+    {void Function(String)? log}) {
+  try {
+    expect(result.errors, isEmpty, reason: result.errors.join('\n'));
+    expect(result.observed.length, greaterThanOrEqualTo(4),
+        reason: 'Expected several source transitions at ${speed}x');
+    _expectInternalClockMedian(
+        result.samples.map((sample) => sample.offsetMs).toList(),
+        'highlight at ${speed}x');
+  } catch (error, stack) {
+    final write = log ?? debugPrintSynchronously;
+    write('JRI_FLITE_TRACKING_FAILURE speed=$speed dropped=${trace.dropped}');
+    for (final sample in result.samples) {
+      write('JRI_FLITE_TRACKING_SAMPLE chunk=${sample.chunkIndex} '
+          'range=${sample.range.start}:${sample.range.end} '
+          'offsetMs=${sample.offsetMs}');
+    }
+    for (final entry in trace.entries) {
+      write('JRI_FLITE_TRACKING_TRACE '
+          'seq=${entry.sequence} tUs=${entry.time.inMicroseconds} '
+          'stage=${entry.stage} event=${entry.eventId} request=${entry.requestId} '
+          'generation=${entry.generation} revision=${entry.revision} '
+          'reason=${entry.reason} elapsedUs=${entry.elapsed?.inMicroseconds} '
+          'index=${entry.index} positionUs=${entry.position?.inMicroseconds} '
+          'nativePlaying=${entry.nativePlaying} '
+          'range=${entry.rangeStart}:${entry.rangeEnd} '
+          'previous=${entry.previousStart}:${entry.previousEnd} '
+          'changed=${entry.changed} incomplete=${entry.incomplete}');
+    }
+    Error.throwWithStackTrace(error, stack);
+  }
 }
 
 bool _hasChunkDelivery(HighlightTraceSnapshot trace, SourceTimingChunk chunk) {
@@ -861,8 +929,56 @@ Future<double> _expectSourceSeek(
     List<TextWordBoundary> words,
     int word,
     int chunkIndex) async {
-  await container.read(ttsServiceProvider).seekToWord(word);
-  return _expectSeekResult(container, handler, chunk, words, word, chunkIndex);
+  final timing = sourceTimingForWord(chunk, words[word])!;
+  return _traceSourceSeek(handler, timing, chunkIndex, () async {
+    await container.read(ttsServiceProvider).seekToWord(word);
+    return _expectSeekResult(
+        container, handler, chunk, words, word, chunkIndex);
+  });
+}
+
+Future<T> _traceSourceSeek<T>(TtsAudioHandler handler, SpokenWordTiming timing,
+    int chunkIndex, Future<T> Function() action) async {
+  handler.enableSnapshotDiagnostics(true);
+  handler.enableHighlightTrace(capacity: 512);
+  try {
+    return await action();
+  } catch (error, stack) {
+    final trace = handler.highlightTrace;
+    final counters = handler.snapshotDiagnostics;
+    final diagnostic = await handler.readSourcePositionSnapshot();
+    Duration? target;
+    try {
+      target = handler.sourceSeekPosition(timing.start, timing.end);
+    } catch (_) {
+      // Preserve the original test failure if the target itself was invalid.
+    }
+    debugPrintSynchronously('JRI_FLITE_SEEK_FAILURE '
+        'index=$chunkIndex startUs=${timing.start.inMicroseconds} '
+        'boundUs=${timing.end.inMicroseconds} reliableEnd=${timing.hasReliableEnd} '
+        'targetUs=${target?.inMicroseconds} '
+        'diagnosticIndex=${diagnostic?.index} '
+        'diagnosticPositionUs=${diagnostic?.position.inMicroseconds} '
+        'playing=${handler.playbackState.value.playing} '
+        'processing=${handler.playbackState.value.processingState} '
+        'dropped=${trace.dropped} counters=$counters');
+    for (final entry in trace.entries) {
+      debugPrintSynchronously('JRI_FLITE_SEEK_TRACE '
+          'seq=${entry.sequence} tUs=${entry.time.inMicroseconds} '
+          'stage=${entry.stage} event=${entry.eventId} request=${entry.requestId} '
+          'generation=${entry.generation} revision=${entry.revision} '
+          'reason=${entry.reason} elapsedUs=${entry.elapsed?.inMicroseconds} '
+          'index=${entry.index} positionUs=${entry.position?.inMicroseconds} '
+          'nativePlaying=${entry.nativePlaying} '
+          'range=${entry.rangeStart}:${entry.rangeEnd} '
+          'previous=${entry.previousStart}:${entry.previousEnd} '
+          'changed=${entry.changed} incomplete=${entry.incomplete}');
+    }
+    Error.throwWithStackTrace(error, stack);
+  } finally {
+    handler.disableHighlightTrace();
+    handler.enableSnapshotDiagnostics(false);
+  }
 }
 
 Future<SourcePositionSnapshot> _waitForFreshSnapshot(
@@ -941,8 +1057,10 @@ Future<void> _expectOnsetOnlySeek(
       ]);
   container.read(sourceTimingChunksProvider.notifier).state = [testChunk];
   try {
-    await container.read(ttsServiceProvider).seekToWord(word);
-    await _expectSeekResult(container, handler, testChunk, words, word, 0);
+    await _traceSourceSeek(handler, onsetOnly, 0, () async {
+      await container.read(ttsServiceProvider).seekToWord(word);
+      await _expectSeekResult(container, handler, testChunk, words, word, 0);
+    });
   } finally {
     container.read(sourceTimingChunksProvider.notifier).state = original;
   }
