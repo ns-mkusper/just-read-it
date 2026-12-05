@@ -61,10 +61,10 @@ void main() {
     );
 
     await tester.tap(find.byKey(const Key('player.launch')).hitTestable());
-    await _pumpUntilFound(tester, find.text('Streaming Playback'),
+    await _pumpUntilFound(tester, find.byKey(const Key('player.seekbar')),
         timeout: const Duration(seconds: 60));
 
-    expect(find.text('Streaming Playback'), findsOneWidget);
+    expect(find.byKey(const Key('player.seekbar')), findsOneWidget);
     expect(find.byKey(const Key('player.highlight.rich_text')), findsOneWidget);
 
     final wavFile = File('${tempDir.path}/just_read_it_playback_sample.wav');

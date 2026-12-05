@@ -25,7 +25,6 @@ class ModelSelectorCard extends ConsumerWidget {
             onTap: () => _openVoiceSheet(context, ref),
           ),
         ),
-        const MarkdownReadingModeControl(),
       ],
     );
   }
@@ -57,8 +56,9 @@ class ModelSelectorCard extends ConsumerWidget {
   }
 }
 
-class MarkdownReadingModeControl extends ConsumerWidget {
-  const MarkdownReadingModeControl({super.key});
+/// Applies to any formatting syntax the parser recognizes, currently Markdown.
+class FormattingModeControl extends ConsumerWidget {
+  const FormattingModeControl({super.key});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -68,12 +68,12 @@ class MarkdownReadingModeControl extends ConsumerWidget {
         padding: const EdgeInsets.all(16),
         child: InputDecorator(
           decoration: const InputDecoration(
-            labelText: 'Markdown',
+            labelText: 'Formatting',
             border: OutlineInputBorder(),
             isDense: true,
           ),
           child: Semantics(
-            label: 'Markdown',
+            label: 'Formatting',
             child: DropdownButtonHideUnderline(
               child: DropdownButton<MarkdownReadingMode>(
                 key: const Key('markdown.reading_mode'),
@@ -99,7 +99,7 @@ class MarkdownReadingModeControl extends ConsumerWidget {
                     if (context.mounted) {
                       ScaffoldMessenger.of(context).showSnackBar(
                         const SnackBar(
-                            content: Text('Could not save Markdown setting')),
+                            content: Text('Could not save Formatting setting')),
                       );
                     }
                   }

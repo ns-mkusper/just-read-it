@@ -41,6 +41,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
   List<TextWordBoundary>? _fallbackBoundaries;
   MarkdownDocument? _boundaryDocument;
   List<TextWordBoundary> _markdownBoundaries = const [];
+  var _showPlaybackSettings = false;
+  double? _seekbarDragWord;
 
   @override
   void initState() {
@@ -397,7 +399,6 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
     final anchorIndex = stoppedPosition?.wordIndex ?? wordIndex;
     final activeWordIndex =
         totalWords == 0 ? 0 : anchorIndex.clamp(0, totalWords - 1).toInt();
-    final currentWord = totalWords == 0 ? 0 : activeWordIndex + 1;
     final anchor =
         totalWords == 0 ? null : effectiveBoundaries[activeWordIndex];
     final fallbackRange =
@@ -435,34 +436,35 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
     final showApproximate = !sourceManaged &&
         (voiceBackend != TtsEngineBackend.fliteClassic || approximateTiming);
     final detailStyle = Theme.of(context).textTheme.bodySmall;
-    final progressValue = totalWords == 0
-        ? 0.0
-        : (currentWord / totalWords).clamp(0.0, 1.0).toDouble();
+    final seekbarMax = totalWords > 1 ? (totalWords - 1).toDouble() : 1.0;
+    final seekbarValue = (_seekbarDragWord ?? activeWordIndex.toDouble())
+        .clamp(0.0, seekbarMax)
+        .toDouble();
     return Scaffold(
-      appBar: AppBar(title: const Text('Streaming Playback')),
+      appBar: AppBar(),
       bottomNavigationBar: SafeArea(
         minimum: const EdgeInsets.fromLTRB(16, 8, 16, 16),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Text(
-              'Word $currentWord of $totalWords',
-              key: const Key('player.progress'),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: Theme.of(context).textTheme.bodySmall,
-            ),
-            const SizedBox(height: 6),
-            LinearProgressIndicator(
+            Slider(
               key: const Key('player.seekbar'),
-              value: progressValue,
-              minHeight: 6,
-              borderRadius: BorderRadius.circular(999),
+              value: seekbarValue,
+              max: seekbarMax,
+              semanticFormatterCallback: (value) =>
+                  'Word ${value.round() + 1} of $totalWords',
+              onChanged: totalWords > 1 && !_awaitingCurrentSession
+                  ? (value) => setState(() => _seekbarDragWord = value)
+                  : null,
+              onChangeEnd: totalWords > 1 && !_awaitingCurrentSession
+                  ? (value) {
+                      setState(() => _seekbarDragWord = null);
+                      unawaited(_seekToWord(value.round()));
+                    }
+                  : null,
             ),
-            const SizedBox(height: 12),
-            const PlaybackPreferenceControls(),
-            const SizedBox(height: 12),
+            const SizedBox(height: 4),
             Row(
               children: [
                 Expanded(
@@ -482,8 +484,23 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                     label: const Text('Stop'),
                   ),
                 ),
+                const SizedBox(width: 4),
+                IconButton(
+                  key: const Key('player.settings_toggle'),
+                  tooltip: _showPlaybackSettings
+                      ? 'Hide playback settings'
+                      : 'Show playback settings',
+                  isSelected: _showPlaybackSettings,
+                  onPressed: () => setState(
+                      () => _showPlaybackSettings = !_showPlaybackSettings),
+                  icon: const Icon(Icons.tune),
+                ),
               ],
             ),
+            if (_showPlaybackSettings) ...[
+              const SizedBox(height: 12),
+              const PlaybackPreferenceControls(),
+            ],
           ],
         ),
       ),

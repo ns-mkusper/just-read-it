@@ -145,8 +145,7 @@ void main() {
     expect(handler.currentIndex, 1,
         reason: 'First Stop should retain the current block');
     expect(handler.position, lessThan(const Duration(milliseconds: 120)));
-    expect(
-        find.textContaining('Word ${firstWordOfBlock + 1} of'), findsOneWidget);
+    expect(_seekbarWord(tester), firstWordOfBlock + 1);
     await tester.pump();
     final boundary = container.read(wordBoundariesProvider)[firstWordOfBlock];
     final paragraph = tester.renderObject<RenderParagraph>(
@@ -206,7 +205,7 @@ void main() {
       TextSelection(
           baseOffset: firstBoundary.start, extentOffset: firstBoundary.end),
     );
-    expect(find.textContaining('Word ${offsets[0] + 1} of'), findsOneWidget);
+    expect(_seekbarWord(tester), offsets[0] + 1);
 
     await tester.tap(find.byKey(const Key('player.pause')));
     await tester.pump();
@@ -246,3 +245,10 @@ void _expectPositionOutline(HighlightRenderBox layer, TextSelection position) {
               layer.colors.primary.toARGB32())),
   );
 }
+
+int _seekbarWord(WidgetTester tester) =>
+    tester
+        .widget<Slider>(find.byKey(const Key('player.seekbar')))
+        .value
+        .round() +
+    1;

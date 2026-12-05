@@ -7,7 +7,7 @@ import 'package:just_read_it/services/markdown_reading_preference.dart';
 import 'package:just_read_it/ui/components.dart';
 
 void main() {
-  testWidgets('Markdown dropdown is labeled and changes the setting',
+  testWidgets('Formatting dropdown is labeled and changes the setting',
       (tester) async {
     final repository = _MemoryRepository();
     final container = ProviderContainer(overrides: [
@@ -19,12 +19,12 @@ void main() {
     await tester.pumpWidget(UncontrolledProviderScope(
       container: container,
       child:
-          const MaterialApp(home: Scaffold(body: MarkdownReadingModeControl())),
+          const MaterialApp(home: Scaffold(body: FormattingModeControl())),
     ));
     await tester.pumpAndSettle();
-    expect(find.text('Markdown'), findsOneWidget);
+    expect(find.text('Formatting'), findsOneWidget);
     expect(find.text('Read as formatted (default)'), findsOneWidget);
-    expect(find.bySemanticsLabel(RegExp('Markdown')), findsWidgets);
+    expect(find.bySemanticsLabel(RegExp('Formatting')), findsWidgets);
 
     await tester.tap(find.byKey(const Key('markdown.reading_mode')));
     await tester.pumpAndSettle();

@@ -90,7 +90,7 @@ void main() {
     final playbackStartMs = launchTimer.elapsedMilliseconds;
     debugPrint('JRI_LONG_DOC_PLAYBACK_STARTED_AFTER_MS=$playbackStartMs '
         'source=first-native-playing-observation index=0');
-    await _pumpUntilFound(tester, find.text('Streaming Playback'),
+    await _pumpUntilFound(tester, find.byKey(const Key('player.seekbar')),
         timeout: const Duration(seconds: 60));
     await _pumpUntilFound(tester, find.byKey(const Key('player.status')),
         timeout: const Duration(seconds: 10));
@@ -569,14 +569,10 @@ String _editorText(WidgetTester tester) {
 }
 
 _PlayerProgress _playerProgress(WidgetTester tester) {
-  final text =
-      tester.widget<Text>(find.byKey(const Key('player.progress'))).data ?? '';
-  final match = RegExp(r'Word (\d+) of (\d+)').firstMatch(text);
-  if (match == null) return const _PlayerProgress(0, 0);
-  return _PlayerProgress(
-    int.parse(match.group(1)!),
-    int.parse(match.group(2)!),
-  );
+  final seekbar = find.byKey(const Key('player.seekbar'));
+  if (seekbar.evaluate().isEmpty) return const _PlayerProgress(0, 0);
+  final slider = tester.widget<Slider>(seekbar);
+  return _PlayerProgress(slider.value.round() + 1, slider.max.round() + 1);
 }
 
 class _PlayerProgress {

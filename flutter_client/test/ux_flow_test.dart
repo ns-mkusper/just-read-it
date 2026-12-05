@@ -45,7 +45,13 @@ void main() {
     final pasteTimer = Stopwatch()..start();
     expect(find.byKey(const Key('playback.speed')), findsNothing);
     expect(find.byKey(const Key('voice.pitch')), findsNothing);
+    expect(find.byKey(const Key('markdown.reading_mode')), findsNothing);
+    await tester.tap(find.byTooltip('Open navigation menu'));
+    await tester.pumpAndSettle();
     expect(find.byKey(const Key('markdown.reading_mode')), findsOneWidget);
+    expect(find.text('Formatting'), findsOneWidget);
+    Navigator.of(tester.element(find.byKey(const Key('editor.menu')))).pop();
+    await tester.pumpAndSettle();
 
     await tester.enterText(find.byKey(const Key('editor.text')), geminiOutput);
     await tester.pump();
@@ -66,8 +72,9 @@ void main() {
     await tester.pump();
 
     expect(speech.lastText, geminiOutput);
-    expect(find.text('Streaming Playback'), findsOneWidget);
     expect(find.byKey(const Key('player.seekbar')), findsOneWidget);
+    expect(find.byKey(const Key('playback.speed')), findsNothing);
+    await _openPlaybackSettings(tester);
     expect(find.byKey(const Key('playback.speed')), findsOneWidget);
     expect(find.byKey(const Key('voice.pitch')), findsOneWidget);
     expect(find.byKey(const Key('player.highlight.rich_text')), findsOneWidget);
@@ -864,7 +871,7 @@ void main() {
     await tester.pump();
 
     expect(speech.lastText, 'Voice check text.');
-    expect(find.text('Streaming Playback'), findsOneWidget);
+    expect(find.byKey(const Key('player.seekbar')), findsOneWidget);
   });
 
   testWidgets('pause button shows play after it is pressed', (tester) async {
@@ -1024,7 +1031,7 @@ void main() {
     expect(player.currentIndexValue, 0);
     expect(container.read(currentWordIndexProvider), 3);
     expect(container.read(currentSourceHighlightProvider), isNull);
-    expect(find.text('Word 1 of 4'), findsOneWidget);
+    expect(_seekbarAt(word: 1, total: 4), findsOneWidget);
     expect(find.text('Position: First'), findsOneWidget);
     final paragraph = tester.renderObject<RenderParagraph>(
       find.byKey(const Key('player.highlight.rich_text')),
@@ -1043,7 +1050,7 @@ void main() {
     await tester.pump();
     expect(container.read(currentSourceHighlightProvider), isNull);
     _expectStoppedPositionPaint(layer, paragraph, text, 'First');
-    expect(find.text('Word 1 of 4'), findsOneWidget);
+    expect(_seekbarAt(word: 1, total: 4), findsOneWidget);
     expect(tester.getRect(find.byKey(const Key('player.highlight.text'))),
         initialViewport);
     expect(tester.getRect(find.byKey(const Key('player.detail.line'))),
@@ -1382,6 +1389,7 @@ void main() {
     );
     await tester.pump();
 
+    await _openPlaybackSettings(tester);
     await _selectDropdownValue(tester, const Key('playback.speed'), '1.50×');
 
     expect(player.speedChanges, contains(1.5));
@@ -1437,10 +1445,12 @@ void main() {
     );
     await tester.pump();
 
-    expect(find.text('Streaming Playback'), findsOneWidget);
+    expect(find.byKey(const Key('player.seekbar')), findsOneWidget);
+    await _openPlaybackSettings(tester);
     expect(find.byKey(const Key('playback.speed')), findsOneWidget);
     expect(find.byKey(const Key('voice.pitch')), findsOneWidget);
-    expect(find.byType(Slider), findsNothing);
+    // The seek bar is the only slider; speed and pitch are dropdowns.
+    expect(find.byType(Slider), findsOneWidget);
 
     await _selectDropdownValue(tester, const Key('playback.speed'), '1.50×');
     await _selectDropdownValue(tester, const Key('voice.pitch'), '1.20×');
@@ -1576,10 +1586,22 @@ Future<void> _selectDropdownValue(
   Key dropdownKey,
   String label,
 ) async {
+  if (find.byKey(dropdownKey).evaluate().isEmpty) {
+    await _openPlaybackSettings(tester);
+  }
   await tester.tap(find.byKey(dropdownKey));
   await tester.pumpAndSettle();
   await tester.tap(find.text(label).last);
   await tester.pumpAndSettle();
+}
+
+// Invoked directly: on the default test view the toggle lies outside the
+// 800-pixel hit-test root.
+Future<void> _openPlaybackSettings(WidgetTester tester) async {
+  tester
+      .widget<IconButton>(find.byKey(const Key('player.settings_toggle')))
+      .onPressed!();
+  await tester.pump();
 }
 
 void _setSurface(WidgetTester tester, Size logicalSize) {
@@ -1748,3 +1770,11 @@ class _FakeDocumentPicker implements DocumentPicker {
     return file;
   }
 }
+
+Finder _seekbarAt({required int word, int? total}) => find.byWidgetPredicate(
+      (widget) =>
+          widget is Slider &&
+          widget.key == const Key('player.seekbar') &&
+          widget.value == word - 1 &&
+          (total == null || widget.max == total - 1),
+    );

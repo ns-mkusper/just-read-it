@@ -55,6 +55,14 @@ claim that the behavior is already implemented. Linked issues track the work.
   by the issues linked below. An issue remains open until its behavior is
   verified, not merely implemented.
 
+## Player screen
+
+- Show no title on the player screen.
+- Place a draggable seek bar above the controls. Its thumb marks the current
+  word; releasing it seeks to that word. Do not show a “Word N of M” label.
+- Show only Play/Pause, Stop and a settings toggle by default. Speed and pitch
+  appear only after the toggle expands the bottom panel.
+
 ## Stop
 
 - On the first press of Stop, stop playback and return to the start of the
@@ -71,8 +79,10 @@ claim that the behavior is already implemented. Linked issues track the work.
 - Parse Markdown into a document structure and map every spoken span to the
   displayed text. Preserve sentence and word highlights and tap-to-seek; the
   same acoustic timing target applies to Markdown.
-- Persist a setting named “Markdown” with “Read as formatted” as the default
-  and “Read literally” for the existing behavior. In formatted mode, display
+- Persist a setting named “Formatting” with “Read as formatted” as the default
+  and “Read literally” for the existing behavior. Put it in the editor's
+  hamburger menu, not under the text box. The one setting covers any pasted
+  formatting the reader recognizes; Markdown is the only one today. In formatted mode, display
   styled headings and emphasis without syntax markers.
 - Speak headings without `#`. Make each heading a block, with roughly 600 ms
   of silence before it (longer for H1 and H2) and 300 ms after it. Insert
