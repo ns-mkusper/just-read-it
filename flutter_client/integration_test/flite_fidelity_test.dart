@@ -364,15 +364,19 @@ void main() {
         final initialRange = container.read(currentSourceHighlightProvider);
         handler.enableHighlightTrace(capacity: 4096);
         late final HighlightTraceSnapshot trace;
+        late final SourcePositionSnapshot endpoint;
         try {
           unawaited(handler.play());
           await Future<void>.delayed(const Duration(milliseconds: 2600));
+          // Audio plays until the pause takes effect, so the trace is read
+          // after the paused endpoint, which bounds onset coverage.
+          await handler.pause();
+          endpoint = await _waitForFreshSnapshot(handler);
           trace = handler.highlightTrace;
         } finally {
           handler.disableHighlightTrace();
           await handler.pause();
         }
-        final endpoint = await _waitForFreshSnapshot(handler);
         final result = _analyzeSourceTrace(trace, [firstChunk], speed,
             initialRange: initialRange, terminalSnapshot: endpoint);
         debugPrint(
