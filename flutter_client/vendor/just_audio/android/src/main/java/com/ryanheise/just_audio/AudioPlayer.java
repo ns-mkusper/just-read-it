@@ -86,6 +86,11 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
     private long updateTime;
     private long bufferedPosition;
     private Long seekPos;
+    // A seek or onset registration for an item that the player's timeline does
+    // not include yet; applied from onTimelineChanged. Media3 ignores a seek to
+    // a missing item, which would otherwise leave the seek result pending.
+    private Integer pendingSeekIndex;
+    private final Map<Integer, List<Long>> pendingOnsets = new HashMap<>();
     private long initialPos;
     private Integer initialIndex;
     private Result prepareResult;
@@ -277,6 +282,22 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
 
     @Override
     public void onTimelineChanged(Timeline timeline, int reason) {
+        if (pendingSeekIndex != null && seekResult != null && seekPos != null
+                && pendingSeekIndex < timeline.getWindowCount()) {
+            final int windowIndex = pendingSeekIndex;
+            pendingSeekIndex = null;
+            player.seekTo(windowIndex, seekPos);
+        }
+        if (!pendingOnsets.isEmpty()) {
+            Iterator<Map.Entry<Integer, List<Long>>> it = pendingOnsets.entrySet().iterator();
+            while (it.hasNext()) {
+                Map.Entry<Integer, List<Long>> entry = it.next();
+                if (entry.getKey() < timeline.getWindowCount()) {
+                    it.remove();
+                    registerOnsets(entry.getKey(), entry.getValue());
+                }
+            }
+        }
         if (initialPos != C.TIME_UNSET || initialIndex != null) {
             int windowIndex = initialIndex != null ? initialIndex : 0;
             player.seekTo(windowIndex, initialPos);
@@ -431,7 +452,9 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
         if ("clearOnsetMarkers".equals(call.method)) {
             Number generation = call.argument("generation");
             clearOnsetMessages();
-            if (generation != null) onsetGeneration = generation.longValue();
+            if (generation != null && generation.longValue() > onsetGeneration) {
+                onsetGeneration = generation.longValue();
+            }
             result.success(null);
             return;
         }
@@ -787,16 +810,31 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
         Number generation = call.argument("generation");
         List<?> onsets = call.argument("onsetsMs");
         if (player == null || index == null || generation == null || onsets == null
-                || generation.longValue() != onsetGeneration) {
+                || generation.longValue() < onsetGeneration) {
             return false;
         }
+        // A newer generation replaces every marker, even if its clear was missed.
+        if (generation.longValue() > onsetGeneration) {
+            clearOnsetMessages();
+            onsetGeneration = generation.longValue();
+        }
         final int itemIndex = index.intValue();
+        List<Long> onsetsMs = new ArrayList<>();
+        for (Object onset : onsets) onsetsMs.add(((Number) onset).longValue());
         cancelOnsetMessages(itemIndex);
-        final long markerGeneration = generation.longValue();
+        pendingOnsets.remove(itemIndex);
+        if (itemIndex >= player.getCurrentTimeline().getWindowCount()) {
+            pendingOnsets.put(itemIndex, onsetsMs);
+            return true;
+        }
+        return registerOnsets(itemIndex, onsetsMs);
+    }
+
+    private boolean registerOnsets(final int itemIndex, List<Long> onsetsMs) {
+        final long markerGeneration = onsetGeneration;
         List<PlayerMessage> messages = new ArrayList<>();
         try {
-            for (Object onset : onsets) {
-                final long onsetMs = ((Number) onset).longValue();
+            for (final long onsetMs : onsetsMs) {
                 messages.add(player.createMessage((messageType, payload) ->
                                 deliverOnset(markerGeneration, itemIndex, onsetMs))
                         .setLooper(Looper.getMainLooper())
@@ -806,6 +844,7 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
                         .send());
             }
         } catch (RuntimeException e) {
+            Log.w(TAG, "Could not register word onsets for item " + itemIndex, e);
             for (PlayerMessage message : messages) message.cancel();
             return false;
         }
@@ -834,6 +873,7 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
     }
 
     private void clearOnsetMessages() {
+        pendingOnsets.clear();
         for (List<PlayerMessage> messages : onsetMessages.values()) {
             for (PlayerMessage message : messages) message.cancel();
         }
@@ -842,6 +882,7 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
 
     private void load(final MediaSource mediaSource, final long initialPosition, final Integer initialIndex, final Result result) {
         clearOnsetMessages();
+        pendingSeekIndex = null;
         this.initialPos = initialPosition;
         this.initialIndex = initialIndex;
         currentIndex = initialIndex != null ? initialIndex : 0;
@@ -1135,6 +1176,11 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
         seekResult = result;
         try {
             int windowIndex = index != null ? index : player.getCurrentMediaItemIndex();
+            Timeline timeline = player.getCurrentTimeline();
+            if (!timeline.isEmpty() && windowIndex >= timeline.getWindowCount()) {
+                pendingSeekIndex = windowIndex;
+                return;
+            }
             player.seekTo(windowIndex, position);
         } catch (RuntimeException e) {
             seekResult = null;
@@ -1175,6 +1221,7 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
             seekResult = null;
             seekPos = null;
         }
+        pendingSeekIndex = null;
     }
 
     private void abortExistingConnection() {

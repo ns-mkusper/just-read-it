@@ -473,9 +473,14 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
   List<List<Duration>> _desiredOnsets = const [];
   final Map<int, List<Duration>> _registeredOnsets = {};
   int _onsetGeneration = 0;
-  // An onset handled natively before the last invalidation may describe a
-  // position from before a seek, so it is dropped.
-  DateTime _lastSnapshotInvalidation = DateTime.fromMillisecondsSinceEpoch(0);
+  // An onset handled natively before the last seek or source change describes
+  // the old position, so it is dropped. Play and pause do not move it.
+  DateTime _lastPositionJump = DateTime.fromMillisecondsSinceEpoch(0);
+
+  Future<void> _seekPlayer(Duration position, {int? index}) {
+    _lastPositionJump = DateTime.now();
+    return _player.seek(position, index: index);
+  }
 
   /// Registers each chunk's word onsets with the native player, which then
   /// reports reaching them. Only changed chunks are sent.
@@ -505,6 +510,7 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
   }
 
   void _resetOnsetMarkers() {
+    _lastPositionJump = DateTime.now();
     _registeredOnsets.clear();
     final generation = ++_onsetGeneration;
     final provider = _player;
@@ -516,7 +522,6 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
 
   void _invalidateNativeSnapshot({bool clearHighlight = false}) {
     _countSnapshotDiagnostic('invalidations');
-    _lastSnapshotInvalidation = DateTime.now();
     _snapshotRevision++;
     _snapshotInvalidations.add(clearHighlight);
   }
@@ -1019,13 +1024,13 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
             if (cancelled ||
                 event.generation != _onsetGeneration ||
                 !event.isPlaying ||
-                event.wallTime.isBefore(_lastSnapshotInvalidation) ||
+                event.wallTime.isBefore(_lastPositionJump) ||
                 _highlightStopped ||
                 _sourceInvalidated ||
                 !(canSample?.call() ?? true) ||
-                _player.processingState != ProcessingState.ready ||
-                _pendingPositionOperations != 0 ||
-                _pendingSpeedOperations != 0) {
+                _player.processingState != ProcessingState.ready) {
+              // A pause or speed change in progress does not move the audio,
+              // so an onset reached before it took effect still counts.
               _countSnapshotDiagnostic('source.onset_dropped');
               return;
             }
@@ -1354,6 +1359,8 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
       if (generation != _sourceGeneration) return;
       debugPrint(
           'JRI_PLAYLIST_CHUNK_APPENDED count=${playlist.children.length}');
+      // Timings can arrive before their item exists natively.
+      _flushOnsetMarkers();
       // A buffer-gap seek runs in this queue, after an in-flight CI rewind.
       await _queuePosition(() async {
         if (_playbackDesired &&
@@ -1361,7 +1368,7 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
             identical(_activePlaylist, playlist) &&
             _player.processingState == ProcessingState.completed &&
             _player.currentIndex != null) {
-          await _player.seek(Duration.zero,
+          await _seekPlayer(Duration.zero,
               index: playlist.children.length - 1);
           if (!await _synchronizePlaybackSpeed(generation)) return;
           if (_playbackDesired &&
@@ -1759,7 +1766,7 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
       if (!_playbackDesired || _sourceInvalidated) return;
       final generation = _sourceGeneration;
       if (_player.processingState == ProcessingState.completed) {
-        await _player.seek(Duration.zero);
+        await _seekPlayer(Duration.zero);
       }
       if (!await _synchronizePlaybackSpeed(generation)) return;
       if (_playbackDesired && !_sourceInvalidated) {
@@ -1791,7 +1798,7 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
       final index = _activePlaylist == null
           ? null
           : (_consecutiveStops > 0 ? 0 : (requestedChunk ?? 0));
-      await _player.seek(Duration.zero, index: index);
+      await _seekPlayer(Duration.zero, index: index);
       if ((index != null && _player.currentIndex != index) ||
           _player.position > const Duration(milliseconds: 100)) {
         throw StateError('The player could not rewind to the requested block.');
@@ -1821,7 +1828,7 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
     await _queuePosition(() async {
       final seekIndex = _activePlaylist == null ? null : 0;
       await _player.pause();
-      await _player.seek(Duration.zero, index: seekIndex);
+      await _seekPlayer(Duration.zero, index: seekIndex);
       _activePlaylist = null;
       _queueChanges.add(null);
       await _player.stop();
@@ -1839,7 +1846,7 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
     _highlightStopped = false;
     _invalidateNativeSnapshot(clearHighlight: true);
     resetStopSequence();
-    return _directPositionOperation(() => _player.seek(position));
+    return _directPositionOperation(() => _seekPlayer(position));
   }
 
   bool isWordChunkAvailable(int? chunkIndex) {
@@ -1926,14 +1933,14 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
         }
         final playlist = _activePlaylist;
         if (playlist == null) {
-          await _player.seek(position);
+          await _seekPlayer(position);
         } else {
           final seekIndex = chunkIndex ?? _player.currentIndex ?? 0;
           traceIndex = seekIndex;
           if (seekIndex < 0 || seekIndex >= playlist.children.length) {
             throw StateError('Audio for the selected word is still buffering.');
           }
-          await _player.seek(position, index: seekIndex);
+          await _seekPlayer(position, index: seekIndex);
         }
         final sought = !_sourceInvalidated &&
             _player.processingState != ProcessingState.idle &&
@@ -1965,7 +1972,7 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
     _highlightStopped = false;
     _invalidateNativeSnapshot(clearHighlight: true);
     return _directPositionOperation(
-        () => _player.seek(_player.position + const Duration(seconds: 15)));
+        () => _seekPlayer(_player.position + const Duration(seconds: 15)));
   }
 
   @override
@@ -1973,7 +1980,7 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
     _highlightStopped = false;
     _invalidateNativeSnapshot(clearHighlight: true);
     return _directPositionOperation(
-        () => _player.seek(_player.position - const Duration(seconds: 15)));
+        () => _seekPlayer(_player.position - const Duration(seconds: 15)));
   }
 
   void _broadcastState(PlaybackEvent event) {
