@@ -72,6 +72,10 @@
     NSString *_ciSeekToken;
     NSNumber *_ciSeekRequest;
     int _ciSequence;
+    // Last recorder sample, used to tell a real discontinuity from a time-jump
+    // notification that AVFoundation also posts around play and pause.
+    double _ciLastSeconds;
+    uint64_t _ciLastTicks;
 #endif
 }
 
@@ -455,6 +459,8 @@
         _ciFailure = @"invalid_native_time";
         return [self ciError:_ciFailure];
     }
+    _ciLastSeconds = CMTimeGetSeconds(time);
+    _ciLastTicks = after;
     return @{@"event": event, @"sequence": @(_ciSequence++), @"positionUs": @(micros.value),
              @"index": @(index), @"beforeTicks": @(before), @"afterTicks": @(after),
              @"timebaseNumer": @(timebase.numer), @"timebaseDenom": @(timebase.denom),
@@ -522,10 +528,20 @@
     @synchronized (self) {
         if (_ciToken && generation == _ciRecorderGeneration &&
             item == _ciItem && notification.object == item) {
-            NSLog(@"JRI_CI_TIME_JUMP positionMs=%.1f rate=%.2f status=%ld",
-                  CMTimeGetSeconds(item.currentTime) * 1000.0, _player.rate,
-                  (long)_player.timeControlStatus);
-            _ciFailure = @"time_jump";
+            mach_timebase_info_data_t timebase;
+            mach_timebase_info(&timebase);
+            const double now = CMTimeGetSeconds(item.currentTime);
+            const double elapsed = (double)(mach_absolute_time() - _ciLastTicks)
+                * timebase.numer / timebase.denom / 1e9;
+            const double maxRate = MAX(_player.rate, _speed) > 1.0 ? MAX(_player.rate, _speed) : 1.0;
+            // Playback cannot move backwards, or forwards faster than the
+            // rate allows; 250 ms covers sampling and notification delay.
+            const BOOL discontinuous = !isfinite(now) || now < _ciLastSeconds - 0.25 ||
+                now > _ciLastSeconds + elapsed * maxRate + 0.25;
+            NSLog(@"JRI_CI_TIME_JUMP positionMs=%.1f lastMs=%.1f elapsedMs=%.1f rate=%.2f status=%ld discontinuous=%d",
+                  now * 1000.0, _ciLastSeconds * 1000.0, elapsed * 1000.0, _player.rate,
+                  (long)_player.timeControlStatus, discontinuous);
+            if (discontinuous) _ciFailure = @"time_jump";
         }
     }
 }
