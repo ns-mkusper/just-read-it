@@ -218,14 +218,19 @@ class IosBackgroundLifecycleObserver with WidgetsBindingObserver {
     required this.backgroundRequested,
     required this.foregroundRequested,
     required this.onBackground,
-  });
+    int? Function()? readIndex,
+  }) : readIndex = readIndex ?? (() => null);
 
   final Duration Function() readPosition;
   final bool Function() backgroundRequested;
   final bool Function() foregroundRequested;
   final void Function() onBackground;
+  // Positions are within the current queue item, so the item index is kept.
+  final int? Function() readIndex;
   Duration? backgroundPosition;
   Duration? foregroundPosition;
+  int? backgroundIndex;
+  int? foregroundIndex;
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
@@ -233,6 +238,7 @@ class IosBackgroundLifecycleObserver with WidgetsBindingObserver {
         backgroundPosition == null &&
         backgroundRequested()) {
       backgroundPosition = readPosition();
+      backgroundIndex = readIndex();
       onBackground();
     }
     if (state == AppLifecycleState.resumed &&
@@ -240,6 +246,7 @@ class IosBackgroundLifecycleObserver with WidgetsBindingObserver {
         foregroundPosition == null &&
         foregroundRequested()) {
       foregroundPosition = readPosition();
+      foregroundIndex = readIndex();
     }
   }
 }
@@ -647,6 +654,7 @@ Future<void> _validateBackgroundPlaybackAndControls(
           file.existsSync() && file.readAsStringSync() == iosHandshakeToken;
       final observer = IosBackgroundLifecycleObserver(
         () => audioHandler.position,
+        readIndex: () => audioHandler.currentIndex,
         backgroundRequested: () =>
             matchesToken(backgroundRequest) && matchesToken(backgroundArmed),
         foregroundRequested: () => matchesToken(foregroundRequest),
@@ -681,15 +689,33 @@ Future<void> _validateBackgroundPlaybackAndControls(
             reason: 'iOS must report a real paused lifecycle state');
         expect(foregroundPosition, isNotNull,
             reason: 'iOS must resume after backgrounding');
-        expect(foregroundPosition!,
-            greaterThan(backgroundPosition! + const Duration(seconds: 2)),
-            reason: 'Playback must advance between background and foreground');
         nativeLifecycle = await tester.runAsync(() => audioHandler
             .readIosCiLifecycle(iosHandshakeToken)
             .timeout(const Duration(seconds: 10)));
         if (nativeLifecycle == null) {
           throw StateError('Native lifecycle unavailable');
         }
+        // Print both clocks before asserting, so a failure shows which one
+        // stopped: the Dart position or the native player time.
+        debugPrint('JRI_IOS_BACKGROUND_POSITIONS '
+            'dart=${observer.backgroundIndex}:${backgroundPosition?.inMilliseconds}'
+            '->${observer.foregroundIndex}:${foregroundPosition?.inMilliseconds} '
+            'native=${nativeLifecycle.map((s) => '${s.event}@${s.index}:${s.position.inMilliseconds}').join(',')}');
+        final backgroundIndex = observer.backgroundIndex;
+        final foregroundIndex = observer.foregroundIndex;
+        expect(backgroundIndex, isNotNull);
+        expect(foregroundIndex, isNotNull);
+        // Reaching a later queue item is progress even though its position
+        // restarts from zero.
+        expect(
+            foregroundIndex! > backgroundIndex! ||
+                (foregroundIndex == backgroundIndex &&
+                    foregroundPosition! >
+                        backgroundPosition! + const Duration(seconds: 2)),
+            isTrue,
+            reason: 'Playback must advance between background and foreground: '
+                'item $backgroundIndex at $backgroundPosition, then item '
+                '$foregroundIndex at $foregroundPosition');
       } finally {
         binding.removeObserver(observer);
       }
