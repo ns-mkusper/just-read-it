@@ -14,6 +14,7 @@ import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.ExoPlaybackException;
 import androidx.media3.exoplayer.LivePlaybackSpeedControl;
 import androidx.media3.exoplayer.LoadControl;
+import androidx.media3.exoplayer.PlayerMessage;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.PlaybackParameters;
@@ -75,6 +76,10 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
     private final MethodChannel methodChannel;
     private final BetterEventChannel eventChannel;
     private final BetterEventChannel dataEventChannel;
+    // Word-onset messages per media item, delivered by ExoPlayer when the
+    // playback position (the audio sink clock) reaches each onset.
+    private final Map<Integer, List<PlayerMessage>> onsetMessages = new HashMap<>();
+    private long onsetGeneration = 0;
 
     private ProcessingState processingState;
     private long updatePosition;
@@ -419,6 +424,17 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
 
     @Override
     public void onMethodCall(final MethodCall call, final Result result) {
+        if ("setOnsetMarkers".equals(call.method)) {
+            result.success(setOnsetMarkers(call));
+            return;
+        }
+        if ("clearOnsetMarkers".equals(call.method)) {
+            Number generation = call.argument("generation");
+            clearOnsetMessages();
+            if (generation != null) onsetGeneration = generation.longValue();
+            result.success(null);
+            return;
+        }
         // Sampling must never create or reactivate an otherwise idle player.
         if ("getNativePositionSnapshot".equals(call.method)) {
             Map<String, Object> snapshot = null;
@@ -766,7 +782,66 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
         return new DefaultDataSource.Factory(context, httpDataSourceFactory);
     }
 
+    private boolean setOnsetMarkers(final MethodCall call) {
+        Number index = call.argument("index");
+        Number generation = call.argument("generation");
+        List<?> onsets = call.argument("onsetsMs");
+        if (player == null || index == null || generation == null || onsets == null
+                || generation.longValue() != onsetGeneration) {
+            return false;
+        }
+        final int itemIndex = index.intValue();
+        cancelOnsetMessages(itemIndex);
+        final long markerGeneration = generation.longValue();
+        List<PlayerMessage> messages = new ArrayList<>();
+        try {
+            for (Object onset : onsets) {
+                final long onsetMs = ((Number) onset).longValue();
+                messages.add(player.createMessage((messageType, payload) ->
+                                deliverOnset(markerGeneration, itemIndex, onsetMs))
+                        .setLooper(Looper.getMainLooper())
+                        .setPosition(itemIndex, onsetMs)
+                        // Kept so a seek back before the onset fires it again.
+                        .setDeleteAfterDelivery(false)
+                        .send());
+            }
+        } catch (RuntimeException e) {
+            for (PlayerMessage message : messages) message.cancel();
+            return false;
+        }
+        onsetMessages.put(itemIndex, messages);
+        return true;
+    }
+
+    private void deliverOnset(long generation, int itemIndex, long onsetMs) {
+        if (player == null || generation != onsetGeneration) return;
+        Map<String, Object> event = new HashMap<>();
+        event.put("generation", generation);
+        event.put("markerIndex", itemIndex);
+        event.put("onsetMs", onsetMs);
+        // The position read here, not the marker, is what the highlight uses.
+        event.put("index", player.getCurrentMediaItemIndex());
+        event.put("positionMs", player.getCurrentPosition());
+        event.put("isPlaying", player.isPlaying());
+        event.put("wallMs", System.currentTimeMillis());
+        methodChannel.invokeMethod("nativeOnset", event);
+    }
+
+    private void cancelOnsetMessages(int itemIndex) {
+        List<PlayerMessage> messages = onsetMessages.remove(itemIndex);
+        if (messages == null) return;
+        for (PlayerMessage message : messages) message.cancel();
+    }
+
+    private void clearOnsetMessages() {
+        for (List<PlayerMessage> messages : onsetMessages.values()) {
+            for (PlayerMessage message : messages) message.cancel();
+        }
+        onsetMessages.clear();
+    }
+
     private void load(final MediaSource mediaSource, final long initialPosition, final Integer initialIndex, final Result result) {
+        clearOnsetMessages();
         this.initialPos = initialPosition;
         this.initialIndex = initialIndex;
         currentIndex = initialIndex != null ? initialIndex : 0;
@@ -1079,6 +1154,7 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
         mediaSources.clear();
         mediaSource = null;
         clearAudioEffects();
+        clearOnsetMessages();
         if (player != null) {
             player.release();
             player = null;
