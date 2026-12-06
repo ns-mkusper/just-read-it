@@ -201,6 +201,7 @@ class TtsService with WidgetsBindingObserver implements SpeechService {
     unawaited(_ref.read(audioHandlerProvider).then((handler) {
       if (!_disposed) {
         _audioHandler = handler;
+        _forwardSourceOnsets(_ref.read(sourceTimingChunksProvider));
         _playbackIntentSub = handler.playbackIntentChanges.listen((desired) {
           if (!_disposed && _ref.read(playbackDesiredProvider) != desired) {
             _ref.read(playbackDesiredProvider.notifier).state = desired;
@@ -216,6 +217,8 @@ class TtsService with WidgetsBindingObserver implements SpeechService {
     }).catchError((Object err) {
       debugPrint('Stop listener setup failed: $err');
     }));
+    _ref.listen<List<SourceTimingChunk>>(sourceTimingChunksProvider,
+        (_, next) => _forwardSourceOnsets(next));
     _ref.listen<bool>(playbackDesiredProvider, (previous, next) {
       final handler = _audioHandler;
       if (handler != null) {
@@ -235,6 +238,19 @@ class TtsService with WidgetsBindingObserver implements SpeechService {
 
   final Ref _ref;
   bool _disposed = false;
+
+  /// The native player reports reaching these onsets, so word changes do not
+  /// wait for the next position read.
+  void _forwardSourceOnsets(List<SourceTimingChunk> chunks) {
+    final handler = _audioHandler;
+    if (_disposed || handler == null || !handler.usesNativeHighlightSnapshots) {
+      return;
+    }
+    handler.updateSourceOnsets([
+      for (final chunk in chunks)
+        [for (final timing in chunk.timings) timing.start],
+    ]);
+  }
   TtsAudioHandler? _audioHandler;
   StreamSubscription<Duration>? _positionSub;
   StreamSubscription<SourcePositionEvent>? _sourcePositionSub;

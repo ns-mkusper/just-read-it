@@ -149,6 +149,14 @@ abstract class NativePositionSnapshotProvider {
   Future<NativePositionSnapshot?> nativePositionSnapshot();
 }
 
+/// Native word-onset delivery: the player reports when its playback position
+/// reaches each registered onset, so a word change does not wait for a poll.
+abstract class NativeOnsetProvider {
+  Stream<AndroidOnsetEvent> get nativeOnsets;
+  Future<bool> setOnsetMarkers(int index, List<Duration> onsets, int generation);
+  Future<void> clearOnsetMarkers(int generation);
+}
+
 /// Wakeup for native playback changes that may not change a PlaybackEvent.
 abstract class NativePlaybackSignalProvider {
   Stream<void> get nativePlaybackChanges;
@@ -168,6 +176,7 @@ class JustAudioPlayerController
     implements
         AudioPlayerController,
         NativePositionSnapshotProvider,
+        NativeOnsetProvider,
         NativePlaybackSignalProvider,
         IosCiPositionProvider {
   JustAudioPlayerController([AudioPlayer? player])
@@ -203,6 +212,18 @@ class JustAudioPlayerController
 
   @override
   Stream<void> get nativePlaybackChanges => _player.androidNativePlayingChanges;
+
+  @override
+  Stream<AndroidOnsetEvent> get nativeOnsets => _player.androidOnsets;
+
+  @override
+  Future<bool> setOnsetMarkers(
+          int index, List<Duration> onsets, int generation) =>
+      _player.androidSetOnsetMarkers(index, onsets, generation);
+
+  @override
+  Future<void> clearOnsetMarkers(int generation) =>
+      _player.androidClearOnsetMarkers(generation);
 
   late final Stream<Duration> _wordPositionStream =
       _player.createPositionStream(
@@ -423,8 +444,55 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
   String _snapshotLaneName(Object lane) =>
       identical(lane, _diagnosticSnapshotLane) ? 'diagnostic' : 'source';
 
+  // Onsets the source currently wants, by chunk, and those registered natively
+  // for the current marker generation.
+  List<List<Duration>> _desiredOnsets = const [];
+  final Map<int, List<Duration>> _registeredOnsets = {};
+  int _onsetGeneration = 0;
+  // An onset handled natively before the last invalidation may describe a
+  // position from before a seek, so it is dropped.
+  DateTime _lastSnapshotInvalidation = DateTime.fromMillisecondsSinceEpoch(0);
+
+  /// Registers each chunk's word onsets with the native player, which then
+  /// reports reaching them. Only changed chunks are sent.
+  void updateSourceOnsets(List<List<Duration>> onsets) {
+    _desiredOnsets = List.unmodifiable(onsets);
+    _flushOnsetMarkers();
+  }
+
+  void _flushOnsetMarkers() {
+    final provider = _player;
+    if (provider is! NativeOnsetProvider || _sourceInvalidated) return;
+    final generation = _onsetGeneration;
+    for (var index = 0; index < _desiredOnsets.length; index++) {
+      final onsets = _desiredOnsets[index];
+      if (onsets.isEmpty || listEquals(_registeredOnsets[index], onsets)) {
+        continue;
+      }
+      _registeredOnsets[index] = onsets;
+      unawaited((provider as NativeOnsetProvider)
+          .setOnsetMarkers(index, onsets, generation)
+          .then((registered) {
+        if (!registered && generation == _onsetGeneration) {
+          _registeredOnsets.remove(index);
+        }
+      }));
+    }
+  }
+
+  void _resetOnsetMarkers() {
+    _registeredOnsets.clear();
+    final generation = ++_onsetGeneration;
+    final provider = _player;
+    if (provider is NativeOnsetProvider) {
+      unawaited(
+          (provider as NativeOnsetProvider).clearOnsetMarkers(generation));
+    }
+  }
+
   void _invalidateNativeSnapshot({bool clearHighlight = false}) {
     _countSnapshotDiagnostic('invalidations');
+    _lastSnapshotInvalidation = DateTime.now();
     _snapshotRevision++;
     _snapshotInvalidations.add(clearHighlight);
   }
@@ -650,6 +718,10 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
     StreamSubscription<void>? availability;
     StreamSubscription<void>? nativeChanges;
     StreamSubscription<bool>? playingChanges;
+    StreamSubscription<AndroidOnsetEvent>? onsets;
+    // The latest native onset this epoch; a polled sample read before it
+    // arrived must not move the highlight back.
+    SourcePositionSnapshot? onsetFloor;
     Timer? timer;
     Timer? retryTimer;
     bool? nativePlaying;
@@ -663,7 +735,7 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
     late Future<void> Function() sample;
 
     void emit(SourcePositionSnapshot? snapshot, _SourceTraceAttempt? trace,
-        {String? reason, bool? nativePlaying}) {
+        {String? reason, bool? nativePlaying, Duration? elapsed}) {
       if (snapshot == null) _countSnapshotDiagnostic('source.emitted_null');
       if (_highlightTraceEnabled &&
           (trace == null || trace.session != _highlightTraceSession)) {
@@ -682,6 +754,7 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
           position: snapshot?.position,
           index: snapshot?.index,
           nativePlaying: nativePlaying,
+          elapsed: elapsed,
         );
       }
       controller.add(SourcePositionEvent(snapshot, trace?.id, trace?.session,
@@ -785,6 +858,22 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
               _outstandingSnapshots >= _maxOutstandingSnapshots) {
             slotBlocked = true;
           }
+        } else if (onsetFloor != null &&
+            (snapshot.index < onsetFloor!.index ||
+                (snapshot.index == onsetFloor!.index &&
+                    snapshot.position < onsetFloor!.position))) {
+          _countSnapshotDiagnostic('source.older_than_onset');
+          if (trace != null) {
+            recordHighlightTrace(
+              stage: 'source_discarded',
+              eventId: trace.id,
+              session: trace.session,
+              requestId: trace.request,
+              generation: trace.generation,
+              revision: trace.revision,
+              reason: 'older_than_onset',
+            );
+          }
         } else {
           _countSnapshotDiagnostic('source.accepted');
           emit((position: snapshot.position, index: snapshot.index), trace,
@@ -831,6 +920,7 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
       onListen: () {
         invalidations = _snapshotInvalidations.stream.listen((clearHighlight) {
           epoch++;
+          onsetFloor = null;
           frameRefreshPending = false;
           if (!cancelled) {
             nativePlaying = null;
@@ -857,6 +947,7 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
             retryTimer?.cancel();
             retryTimer = null;
             epoch++;
+            onsetFloor = null;
             nativePlaying = null;
             if (inFlight) refreshPending = true;
             unawaited(sample());
@@ -886,6 +977,51 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
           _countSnapshotDiagnostic('playing_changes');
           _invalidateNativeSnapshot();
         });
+        if (provider is NativeOnsetProvider) {
+          onsets = (provider as NativeOnsetProvider).nativeOnsets.listen((event) {
+            // Delivery latency on the device wall clock, native handler to here.
+            final received = DateTime.now();
+            if (cancelled ||
+                event.generation != _onsetGeneration ||
+                !event.isPlaying ||
+                event.wallTime.isBefore(_lastSnapshotInvalidation) ||
+                _highlightStopped ||
+                _sourceInvalidated ||
+                !(canSample?.call() ?? true) ||
+                _player.processingState != ProcessingState.ready ||
+                _pendingPositionOperations != 0 ||
+                _pendingSpeedOperations != 0) {
+              _countSnapshotDiagnostic('source.onset_dropped');
+              return;
+            }
+            final snapshot = (position: event.position, index: event.index);
+            final floor = onsetFloor;
+            if (floor != null &&
+                (snapshot.index < floor.index ||
+                    (snapshot.index == floor.index &&
+                        snapshot.position < floor.position))) {
+              return;
+            }
+            onsetFloor = snapshot;
+            final trace = _newTraceAttempt();
+            if (trace != null) {
+              trace.generation = _sourceGeneration;
+              trace.revision = _snapshotRevision;
+              recordHighlightTrace(
+                stage: 'native_onset',
+                eventId: trace.id,
+                session: trace.session,
+                position: event.onset,
+                index: event.markerIndex,
+                elapsed: received.difference(event.wallTime),
+              );
+            }
+            _countSnapshotDiagnostic('source.onset');
+            emit(snapshot, trace,
+                nativePlaying: true,
+                elapsed: received.difference(event.wallTime));
+          });
+        }
         updateTimer();
         unawaited(sample());
       },
@@ -900,6 +1036,7 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
         await availability?.cancel();
         await nativeChanges?.cancel();
         await playingChanges?.cancel();
+        await onsets?.cancel();
       },
     );
     return controller.stream;
@@ -974,6 +1111,7 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
     _highlightStopped = true;
     _invalidateNativeSnapshot(clearHighlight: true);
     _sourceGeneration++;
+    _resetOnsetMarkers();
     _sourceInvalidated = true;
     _speedOverridePending = false;
     setPlaybackDesired(false, notify: false);
@@ -1097,6 +1235,7 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
     _highlightStopped = true;
     _invalidateNativeSnapshot(clearHighlight: true);
     final generation = ++_sourceGeneration;
+    _resetOnsetMarkers();
     if (!_speedOverridePending) {
       _desiredSpeed = speed.clamp(0.5, 3.0).toDouble();
     }
@@ -1125,6 +1264,7 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
       _sourceInvalidated = false;
       _highlightStopped = false;
       _invalidateNativeSnapshot();
+      _flushOnsetMarkers();
       _speedOverridePending = false;
       if (_playbackDesired) unawaited(_player.play());
     });
@@ -1439,6 +1579,7 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
     _invalidateNativeSnapshot(clearHighlight: true);
     resetStopSequence();
     _sourceGeneration++;
+    _resetOnsetMarkers();
     _sourceInvalidated = true;
     _speedOverridePending = false;
     _playbackDesired = false;

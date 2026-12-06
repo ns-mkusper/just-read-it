@@ -194,6 +194,8 @@ class AudioPlayer {
   late final MethodChannel _nativePlayingChannel =
       MethodChannel('com.ryanheise.just_audio.methods.$_id');
   final _nativePlayingChanges = StreamController<void>.broadcast(sync: true);
+  final _nativeOnsets =
+      StreamController<AndroidOnsetEvent>.broadcast(sync: true);
   final _proxy = _ProxyHttpServer();
   AudioSource? _audioSource;
   final Map<String, AudioSource> _audioSources = {};
@@ -305,6 +307,11 @@ class AudioPlayer {
         _useProxyForRequestHeaders = useProxyForRequestHeaders {
     if (_isAndroid() || _isUnitTest()) {
       _nativePlayingChannel.setMethodCallHandler((call) async {
+        if (call.method == 'nativeOnset') {
+          final event = AndroidOnsetEvent._parse(call.arguments);
+          if (!_disposed && event != null) _nativeOnsets.add(event);
+          return;
+        }
         if (call.method != 'nativeIsPlayingChanged') {
           throw MissingPluginException();
         }
@@ -697,6 +704,42 @@ class AudioPlayer {
   /// Native Android isPlaying changes, independent of playback-event equality.
   /// Notifications are wakeups; consumers must request a fresh snapshot.
   Stream<void> get androidNativePlayingChanges => _nativePlayingChanges.stream;
+
+  /// Android word-onset deliveries registered with [androidSetOnsetMarkers].
+  Stream<AndroidOnsetEvent> get androidOnsets => _nativeOnsets.stream;
+
+  /// Asks ExoPlayer to report when playback reaches each onset of item
+  /// [index]. Replaces that item's markers. Returns false when no native
+  /// player exists or [generation] is not the current marker generation.
+  Future<bool> androidSetOnsetMarkers(
+      int index, List<Duration> onsets, int generation) async {
+    if (!_isAndroid() || _disposed || _nativePlatform == null) return false;
+    try {
+      return await _nativePlayingChannel.invokeMethod<bool>('setOnsetMarkers', {
+            'index': index,
+            'generation': generation,
+            'onsetsMs': [for (final onset in onsets) onset.inMilliseconds],
+          }) ??
+          false;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  /// Cancels every onset marker and starts marker [generation].
+  Future<void> androidClearOnsetMarkers(int generation) async {
+    if (!_isAndroid() || _disposed || _nativePlatform == null) return;
+    try {
+      await _nativePlayingChannel
+          .invokeMethod<void>('clearOnsetMarkers', {'generation': generation});
+    } on MissingPluginException {
+      return;
+    } on PlatformException {
+      return;
+    }
+  }
 
   /// Reads the Android ExoPlayer's current media position and item index in one
   /// native call. Returns null when no ready native player is available.
@@ -1626,6 +1669,7 @@ class AudioPlayer {
       _nativePlayingChannel.setMethodCallHandler(null);
     }
     await _nativePlayingChanges.close();
+    await _nativeOnsets.close();
     if (_nativePlatform != null) {
       await _disposePlatform(await _nativePlatform!);
       _nativePlatform = null;
@@ -4445,4 +4489,51 @@ HttpClient _createHttpClient({String? userAgent}) {
     client.userAgent = userAgent;
   }
   return client;
+}
+
+/// ExoPlayer reached a registered word onset. [position] and [index] are read
+/// from the player when the message is handled; [onset] is the marker.
+class AndroidOnsetEvent {
+  const AndroidOnsetEvent._(this.generation, this.markerIndex, this.onset,
+      this.index, this.position, this.isPlaying, this.wallTime);
+
+  final int generation;
+  final int markerIndex;
+  final Duration onset;
+  final int index;
+  final Duration position;
+  final bool isPlaying;
+
+  /// Device wall clock when the native handler ran, for delivery latency.
+  final DateTime wallTime;
+
+  static AndroidOnsetEvent? _parse(Object? raw) {
+    if (raw is! Map) return null;
+    final generation = raw['generation'];
+    final markerIndex = raw['markerIndex'];
+    final onsetMs = raw['onsetMs'];
+    final index = raw['index'];
+    final positionMs = raw['positionMs'];
+    final isPlaying = raw['isPlaying'];
+    final wallMs = raw['wallMs'];
+    if (generation is! int ||
+        markerIndex is! int ||
+        onsetMs is! int ||
+        index is! int ||
+        index < 0 ||
+        positionMs is! int ||
+        positionMs < 0 ||
+        isPlaying is! bool ||
+        wallMs is! int) {
+      return null;
+    }
+    return AndroidOnsetEvent._(
+        generation,
+        markerIndex,
+        Duration(milliseconds: onsetMs),
+        index,
+        Duration(milliseconds: positionMs),
+        isPlaying,
+        DateTime.fromMillisecondsSinceEpoch(wallMs));
+  }
 }

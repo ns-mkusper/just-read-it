@@ -378,7 +378,9 @@ void main() {
         debugPrint(
             'JRI_FLITE_TRACKING_SPEED_${speed}X_WORDS=${result.observed.length} '
             'reappearances=${result.reappearances} blackouts=${result.blackouts} '
-            'source_unavailable=${result.sourceUnavailable} source_gaps=${result.sourceGaps} startup_unavailable=${result.startupUnavailable}');
+            'source_unavailable=${result.sourceUnavailable} source_gaps=${result.sourceGaps} startup_unavailable=${result.startupUnavailable} '
+            'native_onsets=${trace.entries.where((entry) => entry.stage == 'native_onset').length} '
+            'offsets_ms=${result.samples.map((sample) => sample.offsetMs.toStringAsFixed(1)).join(',')}');
         _expectTrackingResult(trace, result, speed);
       }
       await handler.hardStop();
@@ -810,7 +812,14 @@ _TraceResult _analyzeSourceTrace(
     result.observed.add(range);
     confirmed
         .add((chunk: index, range: range, sourceSequence: source.sequence));
-    final offset = _sourceClockWallOffsetMs(position - timing.start, speed);
+    // A native onset reports the player position when ExoPlayer handled it;
+    // its measured delivery to Dart is part of the highlight delay.
+    final onsetDelivery = entries('native_onset', id);
+    final deliveryMs = onsetDelivery.length == 1
+        ? (onsetDelivery.single.elapsed?.inMicroseconds ?? 0) / 1000
+        : 0.0;
+    final offset =
+        _sourceClockWallOffsetMs(position - timing.start, speed) + deliveryMs;
     result.samples.add(_TraceSample(range, index, offset));
     if (!_withinInternalClockWindow(offset)) {
       result.errors.add(
