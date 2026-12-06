@@ -149,11 +149,15 @@ with open(log_path, 'wb' if log_mode == 'write' else 'ab', buffering=0) as log:
             return True
         except ProcessLookupError:
             return False
+        except PermissionError:
+            # macOS reports EPERM once only unsignalable (exited) members
+            # remain, so nothing in the group can still run.
+            return False
 
     def signal_group(sig):
         try:
             os.killpg(proc.pid, sig)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             pass
 
     while True:
@@ -476,7 +480,7 @@ xcrun simctl boot "$DEVICE_ID" >/dev/null 2>&1 || true
 xcrun simctl bootstatus "$DEVICE_ID" -b
 
 rm -f build/screenshots/integration_response_data.json
-if run_flutter_drive_logged 600 write \
+if run_flutter_drive_logged 1500 write \
   flutter drive \
     --driver=test_driver/integration_test.dart \
     --target=integration_test/emulator_flow_test.dart \
@@ -494,7 +498,7 @@ else
   xcrun simctl terminate "$DEVICE_ID" com.example.justReadIt || true
   xcrun simctl uninstall "$DEVICE_ID" com.example.justReadIt || true
   rm -f build/screenshots/integration_response_data.json
-  run_flutter_drive_logged 600 write \
+  run_flutter_drive_logged 1500 write \
     flutter drive \
       --driver=test_driver/integration_test.dart \
       --target=integration_test/emulator_flow_test.dart \
