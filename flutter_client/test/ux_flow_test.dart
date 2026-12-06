@@ -42,9 +42,6 @@ void main() {
 
     const geminiOutput =
         'AI draft: summarize this chapter, then read it aloud with focus.';
-    final pasteTimer = Stopwatch()..start();
-    expect(find.byKey(const Key('playback.speed')), findsNothing);
-    expect(find.byKey(const Key('voice.pitch')), findsNothing);
     expect(find.byKey(const Key('markdown.reading_mode')), findsNothing);
     await tester.tap(find.byTooltip('Open navigation menu'));
     await tester.pumpAndSettle();
@@ -52,6 +49,10 @@ void main() {
     expect(find.text('Formatting'), findsOneWidget);
     Navigator.of(tester.element(find.byKey(const Key('editor.menu')))).pop();
     await tester.pumpAndSettle();
+
+    final pasteTimer = Stopwatch()..start();
+    expect(find.byKey(const Key('playback.speed')), findsNothing);
+    expect(find.byKey(const Key('voice.pitch')), findsNothing);
 
     await tester.enterText(find.byKey(const Key('editor.text')), geminiOutput);
     await tester.pump();
