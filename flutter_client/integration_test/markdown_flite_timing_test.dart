@@ -470,6 +470,32 @@ void registerMarkdownTraceTests() {
     await tester.pump();
   });
 
+  test('native onset sources need one earlier onset, not a poll request', () {
+    HighlightTraceEntry entry(int sequence, String stage, Duration elapsed) =>
+        HighlightTraceEntry(
+            sequence: sequence,
+            stage: stage,
+            time: Duration.zero,
+            eventId: 7,
+            reason: stage == 'source_emission' ? 'accepted' : null,
+            elapsed: elapsed,
+            position: const Duration(milliseconds: 100),
+            index: 0);
+    const delay = Duration(milliseconds: 2);
+    final onset = entry(1, 'native_onset', delay);
+    final source = entry(2, 'source_emission', delay);
+    expect(_snapshotErrors([onset, source], source), isEmpty);
+    expect(_snapshotErrors([source], source), isNotEmpty);
+    expect(_snapshotErrors([onset, onset, source], source), isNotEmpty);
+    expect(
+        _snapshotErrors([entry(3, 'native_onset', delay), source], source),
+        isNotEmpty);
+    expect(
+        _snapshotErrors([entry(1, 'native_onset', Duration.zero), source],
+            source),
+        isNotEmpty);
+  });
+
   test('silence windows use WAV frame boundaries', () {
     final wav = _fixtureWav(sampleRate: 1000, frames: 1000);
     final window = _windowFromWav(wav,
@@ -866,16 +892,32 @@ List<String> _joinErrors(
 
 List<String> _snapshotErrors(
     List<HighlightTraceEntry> entries, HighlightTraceEntry source) {
+  List<HighlightTraceEntry> of(String stage) => entries
+      .where((entry) => entry.stage == stage && entry.eventId == source.eventId)
+      .toList();
+  final onsets = of('native_onset');
   if (source.eventId == null ||
-      source.requestId == null ||
+      (source.requestId == null && onsets.isEmpty) ||
       source.position == null ||
       source.index == null ||
       source.reason != 'accepted') {
     return ['Accepted source snapshot lacks a request or position'];
   }
-  List<HighlightTraceEntry> of(String stage) => entries
-      .where((entry) => entry.stage == stage && entry.eventId == source.eventId)
-      .toList();
+  if (source.requestId == null) {
+    // ExoPlayer reported reaching an onset; it carries no poll request, and
+    // its delivery delay is added to the measured offset instead.
+    if (onsets.length != 1) {
+      return ['Ambiguous native onset for event ${source.eventId}'];
+    }
+    final onset = onsets.single;
+    if (onset.sequence >= source.sequence ||
+        onset.elapsed == null ||
+        onset.elapsed!.isNegative ||
+        source.elapsed != onset.elapsed) {
+      return ['Invalid native onset provenance for event ${source.eventId}'];
+    }
+    return const [];
+  }
   final starts = of('request_start');
   final reads = of('read_check');
   final deliveries = of('delivery_check');
@@ -1248,8 +1290,14 @@ _Result _analyze(
     seen.add(range);
     result.mapped.addAll(observation.current);
     confirmed.add((chunk: index, range: range, sequence: source.sequence));
+    // A native onset's measured delivery to Dart is part of the delay.
+    final onset = parts.where((e) => e.stage == 'native_onset').toList();
+    final deliveryMs = onset.length == 1
+        ? (onset.single.elapsed?.inMicroseconds ?? 0) / 1000
+        : 0.0;
     final offset =
-        (position - matches.single.start).inMicroseconds / speed / 1000;
+        (position - matches.single.start).inMicroseconds / speed / 1000 +
+            deliveryMs;
     result.offsets.add(offset);
     debugPrint('JRI_MARKDOWN_SAMPLE speed=$speed event=$id chunk=$index '
         'range=$range previous=$previous positionUs=${position.inMicroseconds} '
