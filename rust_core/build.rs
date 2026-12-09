@@ -25,6 +25,8 @@ fn main() {
         build.file(flite.join(file));
     }
 
+    build.file("src/engine/flite_timing.c");
+    println!("cargo:rerun-if-changed=src/engine/flite_timing.c");
     build.compile("embedded_flite");
 }
 
@@ -47,17 +49,26 @@ fn fetch_flite(destination: &Path) {
     if let Some(parent) = destination.parent() {
         std::fs::create_dir_all(parent).expect("create flite download parent");
     }
-    let status = Command::new("git")
-        .args([
-            "clone",
-            "--depth",
-            "1",
-            "https://github.com/festvox/flite.git",
-        ])
-        .arg(destination)
-        .status()
-        .expect("run git clone for embedded Flite source");
-    assert!(status.success(), "failed to fetch embedded Flite source");
+    // GitHub clones fail transiently on CI runners, so retry a few times.
+    for attempt in 1..=4 {
+        let _ = std::fs::remove_dir_all(destination);
+        let status = Command::new("git")
+            .args([
+                "clone",
+                "--depth",
+                "1",
+                "https://github.com/festvox/flite.git",
+            ])
+            .arg(destination)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .status()
+            .expect("run git clone for embedded Flite source");
+        if status.success() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(5 * attempt));
+    }
+    panic!("failed to fetch embedded Flite source");
 }
 
 const FLITE_FILES: &[&str] = &[
