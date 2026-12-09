@@ -227,7 +227,7 @@ PY
         observed = trace.index('background-observed')
         foreground = trace.index('launch:com.example.justReadIt')
         self.assertLess(background, observed)
-        self.assertEqual(trace[observed + 1:foreground].count('sleep:1'), 9)
+        self.assertEqual(trace[observed + 1:foreground].count('sleep:1'), 8)
         self.assertIn('screenshot', trace[observed + 1:foreground])
         self.assertLess(trace.index('ready'), trace.index('background-armed'))
         self.assertLess(trace.index('background-armed'), background)
