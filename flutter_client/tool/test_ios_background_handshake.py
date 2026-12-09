@@ -155,7 +155,7 @@ class IosBackgroundHandshakeTest(unittest.TestCase):
 
     def test_host_backgrounds_then_foregrounds_before_acknowledgement(self):
         body = r'''
-          sleep() { echo "sleep:$1" >> "$TRACE"; command sleep 0.05; }
+          sleep() { echo "sleep:$1" >> "$TRACE"; command sleep 0.15; }
           xcrun() {
             case "$2" in
               get_app_container) printf '%s\n' "$SANDBOX" ;;
