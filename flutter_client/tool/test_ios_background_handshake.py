@@ -146,7 +146,7 @@ class IosBackgroundHandshakeTest(unittest.TestCase):
 
     def test_host_backgrounds_then_foregrounds_before_acknowledgement(self):
         body = r'''
-          sleep() { echo "sleep:$1" >> "$TRACE"; command sleep 0.05; }
+          sleep() { echo "sleep:$1" >> "$TRACE"; command sleep 0.15; }
           xcrun() {
             case "$2" in
               get_app_container) printf '%s\n' "$SANDBOX" ;;
@@ -215,7 +215,7 @@ PY
         observed = trace.index('background-observed')
         foreground = trace.index('launch:com.example.justReadIt')
         self.assertLess(background, observed)
-        self.assertEqual(trace[observed + 1:foreground].count('sleep:1'), 8)
+        self.assertEqual(trace[observed + 1:foreground].count('sleep:1'), 3)
         self.assertIn('screenshot', trace[observed + 1:foreground])
         self.assertLess(trace.index('ready'), trace.index('background-armed'))
         self.assertLess(trace.index('background-armed'), background)

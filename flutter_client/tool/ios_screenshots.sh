@@ -336,15 +336,21 @@ run_long_markdown_drive_with_background_controls() {
     terminate_background_drive "$drive_pid" || return 125
     return 1
   fi
-  for _ in {1..8}; do
+  # The native recorder must stay on the first queue item (about 24s of audio)
+  # through background, foreground, pause and resume. A simulator screenshot
+  # can take several seconds, so take it during the hold instead of after it.
+  xcrun simctl io "$DEVICE_ID" screenshot build/screenshots/background-ios-home.png &
+  local screenshot_pid=$!
+  for _ in {1..3}; do
     if ! kill -0 "$drive_pid" 2>/dev/null; then
       echo "Flutter drive exited while app was backgrounded" >&2
+      wait "$screenshot_pid" || true
       terminate_background_drive "$drive_pid" || return 125
       return 1
     fi
     sleep 1
   done
-  xcrun simctl io "$DEVICE_ID" screenshot build/screenshots/background-ios-home.png || true
+  wait "$screenshot_pid" || true
   if ! kill -0 "$drive_pid" 2>/dev/null ||
      ! write_ios_handshake_signal "$token" foreground-request ||
      ! xcrun simctl launch "$DEVICE_ID" com.example.justReadIt; then
