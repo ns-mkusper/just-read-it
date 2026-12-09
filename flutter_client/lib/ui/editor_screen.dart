@@ -7,6 +7,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'components.dart';
 import '../services/document_picker.dart';
 import '../services/document_repository.dart';
+import '../services/markdown_detection.dart';
+import '../services/markdown_document.dart';
 import '../services/text_analysis.dart';
 import '../services/tts_service.dart';
 import 'player_screen.dart';
@@ -24,6 +26,10 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
   Timer? _draftSaveDebounce;
   var _status = 'Loading saved text...';
   var _hydrating = true;
+  var _lastValue = TextEditingValue.empty;
+  TextRange? _markdownInsertion;
+  TextEditingValue? _formatUndo;
+  var _applyingFormatting = false;
 
   @override
   void initState() {
@@ -61,15 +67,104 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
               : 'Restored saved text.';
       _hydrating = false;
     });
+    if (userAlreadyEnteredText) _scheduleDraftSave();
   }
 
   void _handleTextChanged() {
-    if (!_hydrating) {
+    final value = _controller.value;
+    final previous = _lastValue;
+    _lastValue = value;
+    if (_hydrating) {
+      _markdownInsertion = null;
+      _formatUndo = null;
+    } else if (value.text != previous.text) {
+      if (!_applyingFormatting) {
+        _markdownInsertion = null;
+        _formatUndo = null;
+        if (!_hasComposition(previous) && !_hasComposition(value)) {
+          final insertion = _insertedRange(previous, value);
+          if (insertion != null &&
+              looksLikeMarkdown(
+                  value.text.substring(insertion.start, insertion.end))) {
+            _markdownInsertion = insertion;
+          }
+        }
+      }
       _scheduleDraftSave();
     }
-    if (mounted) {
-      setState(() {});
+    if (mounted) setState(() {});
+  }
+
+  bool _hasComposition(TextEditingValue value) =>
+      value.composing.isValid && !value.composing.isCollapsed;
+
+  TextRange? _insertedRange(TextEditingValue oldValue, TextEditingValue value) {
+    final oldText = oldValue.text;
+    final text = value.text;
+    final selection = oldValue.selection;
+    if (selection.isValid && selection.end <= oldText.length) {
+      final start = selection.start;
+      final end = text.length - (oldText.length - selection.end);
+      if (end > start &&
+          text.startsWith(oldText.substring(0, start)) &&
+          text.substring(end) == oldText.substring(selection.end)) {
+        return TextRange(start: start, end: end);
+      }
     }
+    var start = 0;
+    while (start < oldText.length &&
+        start < text.length &&
+        oldText.codeUnitAt(start) == text.codeUnitAt(start)) {
+      start++;
+    }
+    var oldEnd = oldText.length;
+    var end = text.length;
+    while (oldEnd > start &&
+        end > start &&
+        oldText.codeUnitAt(oldEnd - 1) == text.codeUnitAt(end - 1)) {
+      oldEnd--;
+      end--;
+    }
+    return end > start ? TextRange(start: start, end: end) : null;
+  }
+
+  void _removeFormatting() {
+    final original = _controller.value;
+    if (_markdownInsertion == null || _hasComposition(original)) return;
+    late final String cleaned;
+    try {
+      cleaned = MarkdownDocument.parse(original.text).displayText;
+    } catch (_) {
+      setState(() {
+        _status = 'Could not remove formatting. Your text is unchanged.';
+      });
+      return;
+    }
+    _markdownInsertion = null;
+    _formatUndo = original;
+    _applyingFormatting = true;
+    try {
+      _controller.value = TextEditingValue(
+        text: cleaned,
+        selection: TextSelection.collapsed(offset: cleaned.length),
+      );
+    } finally {
+      _applyingFormatting = false;
+    }
+    setState(() {});
+  }
+
+  void _undoFormatting() {
+    final original = _formatUndo;
+    if (original == null || _hasComposition(_controller.value)) return;
+    _formatUndo = null;
+    _applyingFormatting = true;
+    try {
+      _controller.value = original;
+    } finally {
+      _applyingFormatting = false;
+    }
+    setState(() {});
   }
 
   void _scheduleDraftSave() {
@@ -94,6 +189,19 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
+      appBar: AppBar(),
+      drawer: const Drawer(
+        key: Key('editor.menu'),
+        child: SafeArea(
+          child: Padding(
+            padding: EdgeInsets.all(8),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [FormattingModeControl()],
+            ),
+          ),
+        ),
+      ),
       bottomNavigationBar: SafeArea(
         minimum: const EdgeInsets.fromLTRB(16, 16, 16, 32),
         child: _buildLaunchButton(context),
@@ -153,6 +261,43 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
                   border: OutlineInputBorder(),
                 ),
               ),
+              if (_markdownInsertion != null || _formatUndo != null)
+                Card(
+                  key: const Key('markdown.paste_banner'),
+                  child: Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: Wrap(
+                      spacing: 8,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        Text(_formatUndo == null
+                            ? 'Pasted text may contain Markdown formatting.'
+                            : 'Formatting removed.'),
+                        TextButton(
+                          key: Key(_formatUndo == null
+                              ? 'markdown.remove_formatting'
+                              : 'markdown.undo_formatting'),
+                          onPressed: _hasComposition(_controller.value)
+                              ? null
+                              : _formatUndo == null
+                                  ? _removeFormatting
+                                  : _undoFormatting,
+                          child: Text(_formatUndo == null
+                              ? 'Remove formatting'
+                              : 'Undo'),
+                        ),
+                        IconButton(
+                          tooltip: 'Dismiss',
+                          onPressed: () => setState(() {
+                            _markdownInsertion = null;
+                            _formatUndo = null;
+                          }),
+                          icon: const Icon(Icons.close),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
               const SizedBox(height: 16),
               const ModelSelectorCard(),
               const SizedBox(height: 24),
@@ -234,6 +379,8 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
   void _applyImportedDocument(ReaderDocument document) {
     if (!mounted) return;
     _hydrating = true;
+    _markdownInsertion = null;
+    _formatUndo = null;
     _controller.text = document.text;
     setState(() {
       _title = document.title;
@@ -251,6 +398,8 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
 
   Future<void> _startNewDocument() async {
     _hydrating = true;
+    _markdownInsertion = null;
+    _formatUndo = null;
     _controller.clear();
     setState(() {
       _title = 'Untitled note';

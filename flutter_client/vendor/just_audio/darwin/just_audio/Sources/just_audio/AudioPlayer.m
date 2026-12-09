@@ -155,13 +155,15 @@
             [self pause];
             result(@{});
 #if TARGET_OS_IOS && DEBUG
-        } else if ([@"jriCiSeekFirst" isEqualToString:call.method]) {
+        } else if ([@"jriCiSeekFirst" isEqualToString:call.method] ||
+                   [@"jriCiSeekItem" isEqualToString:call.method]) {
             if (@available(iOS 13.0, *)) {
-                [self ciSeekFirst:request result:result];
+                [self ciSeek:request first:[call.method isEqualToString:@"jriCiSeekFirst"] result:result];
             } else {
                 result([self ciError:@"ios_version"]);
             }
-        } else if ([@"jriCiCancelSeekFirst" isEqualToString:call.method]) {
+        } else if ([@"jriCiCancelSeekFirst" isEqualToString:call.method] ||
+                   [@"jriCiCancelSeekItem" isEqualToString:call.method]) {
             if (@available(iOS 13.0, *)) {
                 result([self ciCancelSeekFirst:request]);
             } else {
@@ -263,11 +265,15 @@
     result([self ciError:reason]);
 }
 
-- (void)ciSeekFirst:(NSDictionary *)request result:(FlutterResult)result API_AVAILABLE(ios(13.0)) {
+- (void)ciSeek:(NSDictionary *)request first:(BOOL)first result:(FlutterResult)result API_AVAILABLE(ios(13.0)) {
     NSString *token = request[@"token"];
     NSNumber *requestId = request[@"requestId"];
+    id requestedIndex = first ? @0 : request[@"index"];
     if (![NSThread isMainThread] || ![token isKindOfClass:[NSString class]] ||
         ![requestId isKindOfClass:[NSNumber class]] || requestId.longLongValue <= 0 ||
+        ![requestedIndex isKindOfClass:[NSNumber class]] ||
+        CFGetTypeID((__bridge CFTypeRef)requestedIndex) == CFBooleanGetTypeID() ||
+        CFNumberIsFloatType((__bridge CFNumberRef)requestedIndex) ||
         [token rangeOfString:@"^[a-f0-9]{32}$" options:NSRegularExpressionSearch].location == NSNotFound) {
         result([self ciError:@"invalid_ci_seek"]);
         return;
@@ -276,18 +282,21 @@
         !_player.currentItem || _playing || _player.rate != 0 ||
         _player.timeControlStatus != AVPlayerTimeControlStatusPaused ||
         _processingState != ready || CMTIME_IS_VALID(_seekPos) ||
-        !_indexedAudioSources.count || _index < 0 || _index >= _indexedAudioSources.count) {
+        !_indexedAudioSources.count || _index < 0 || _index >= _indexedAudioSources.count ||
+        !JriCiSeekIndexValid([requestedIndex longLongValue], _indexedAudioSources.count, _index, !first)) {
         [self ciRejectSeek:@"ci_seek_not_ready" result:result];
         return;
     }
-    IndexedAudioSource *source = _indexedAudioSources[0];
+    int index = [requestedIndex intValue];
+    IndexedAudioSource *source = _indexedAudioSources[index];
     if (![source isKindOfClass:[UriAudioSource class]] ||
         ![[NSURL URLWithString:((UriAudioSource *)source).uri] isFileURL]) {
         [self ciRejectSeek:@"ci_seek_unsupported_source" result:result];
         return;
     }
     AVPlayerItem *target = source.playerItem;
-    if (!target || target.status != AVPlayerItemStatusReadyToPlay) {
+    if (!target || target.status != AVPlayerItemStatusReadyToPlay ||
+        (!first && _player.currentItem != target)) {
         [self ciRejectSeek:@"ci_seek_target_not_ready" result:result];
         return;
     }
@@ -313,9 +322,10 @@
         @synchronized (player) {
             BOOL ownsTicket = player->_ciSeekState.generation == ticket.generation &&
                 player->_ciSeekState.pending && player->_ciSeekState.request == ticket.request;
-            BOOL sameItem = player->_indexedAudioSources.count > 0 &&
-                player->_indexedAudioSources[0] == source && player->_index == 0 &&
-                player->_player.currentItem == target;
+            BOOL validIndex = JriCiSeekIndexValid(index, player->_indexedAudioSources.count, player->_index, true);
+            BOOL sameItem = JriCiSeekSameItem(index, player->_indexedAudioSources.count, player->_index,
+                validIndex && player->_indexedAudioSources[index] == source,
+                player->_player.currentItem == target);
             success = finished && ownsTicket && sameItem && !player->_playing &&
                 !player->_ciSeekState.cancelled && !player->_ciSeekState.unconfirmed &&
                 player->_player.rate == 0 &&
@@ -337,7 +347,10 @@
             player->_ciSeekToken = nil;
             player->_ciSeekRequest = nil;
         }
-        if (success) result(@{@"token": token, @"requestId": requestId, @"confirmed": @(YES)});
+        if (success) {
+            if (first) result(@{@"token": token, @"requestId": requestId, @"confirmed": @(YES)});
+            else result(@{@"token": token, @"requestId": requestId, @"index": @(index), @"confirmed": @(YES)});
+        }
         else result([player ciError:reason ?: @"ci_seek_invalidated"]);
     };
     _ciSeekToken = [token copy];
@@ -349,7 +362,7 @@
     @try {
         _seekPos = kCMTimeZero;
         [self updatePosition];
-        [self enqueueFrom:0];
+        [self enqueueFrom:index];
         if (_player.currentItem != target) {
             finish(NO, @"ci_seek_item_changed");
             return;

@@ -77,7 +77,8 @@ void main() {
                 null);
             return {'duration': 10000000};
           }
-          if (call.method == 'jriCiSeekFirst') {
+          if (call.method == 'jriCiSeekFirst' ||
+              call.method == 'jriCiSeekItem') {
             if (seekError != null) {
               throw PlatformException(
                   code: 'jri_ci_unavailable', message: seekError);
@@ -86,9 +87,14 @@ void main() {
             final response = Map<Object?, Object?>.from(seekResponse as Map);
             response.putIfAbsent(
                 'requestId', () => (call.arguments as Map)['requestId']);
+            if (call.method == 'jriCiSeekItem') {
+              response.putIfAbsent(
+                  'index', () => (call.arguments as Map)['index']);
+            }
             return response;
           }
-          if (call.method == 'jriCiCancelSeekFirst') {
+          if (call.method == 'jriCiCancelSeekFirst' ||
+              call.method == 'jriCiCancelSeekItem') {
             final args = call.arguments as Map;
             if (seekDelay != null && !seekDelay!.isCompleted) {
               seekDelay!.completeError(PlatformException(
@@ -228,6 +234,103 @@ void main() {
     expect((cancel.arguments as Map)['requestId'],
         (seek.arguments as Map)['requestId']);
     expect(await player.iosCiCancelSeekFirst(token), isFalse);
+  });
+
+  test('indexed CI rewind sends and validates the requested item', () async {
+    await player.iosCiSeekItem(token, 4);
+    final seek = calls.lastWhere((call) => call.method == 'jriCiSeekItem');
+    expect((seek.arguments as Map)['index'], 4);
+    expect((seek.arguments as Map)['token'], token);
+    expect((seek.arguments as Map)['requestId'], isA<int>());
+    seekResponse = {'token': token, 'index': 0, 'confirmed': true};
+    await expectLater(player.iosCiSeekItem(token, 4), throwsStateError);
+    seekResponse = {'token': token, 'index': 4, 'confirmed': false};
+    await expectLater(player.iosCiSeekItem(token, 4), throwsStateError);
+    seekResponse = {'token': 'wrong', 'index': 4, 'confirmed': true};
+    await expectLater(player.iosCiSeekItem(token, 4), throwsStateError);
+    seekResponse = {
+      'token': token,
+      'requestId': -1,
+      'index': 4,
+      'confirmed': true
+    };
+    await expectLater(player.iosCiSeekItem(token, 4), throwsStateError);
+    final previousCalls = calls.length;
+    await expectLater(player.iosCiSeekItem(token, -1), throwsStateError);
+    await expectLater(
+        player.iosCiSeekItem(token, 0x80000000), throwsStateError);
+    expect(calls.length, previousCalls);
+  });
+
+  test('indexed rewind propagates native readiness and identity failures',
+      () async {
+    for (final reason in [
+      'ci_seek_not_ready',
+      'ci_seek_target_not_ready',
+      'ci_seek_unsupported_source',
+      'ci_seek_item_changed',
+      'ci_seek_invalidated',
+      'ci_seek_timeout'
+    ]) {
+      seekError = reason;
+      await expectLater(
+          player.iosCiSeekItem(token, 3),
+          throwsA(isA<PlatformException>()
+              .having((error) => error.message, 'message', reason)));
+    }
+  });
+
+  test('indexed and first rewinds share the overlap and arm fence', () async {
+    seekDelay = Completer<Object?>();
+    final pending = player.iosCiSeekItem(token, 3);
+    await Future<void>.delayed(Duration.zero);
+    await expectLater(player.iosCiSeekFirst(token), throwsStateError);
+    await expectLater(player.iosCiSeekItem(token, 4), throwsStateError);
+    await expectLater(player.iosCiArm(token, 3), throwsStateError);
+    final seek = calls.lastWhere((call) => call.method == 'jriCiSeekItem');
+    seekDelay!.complete({
+      'token': token,
+      'requestId': (seek.arguments as Map)['requestId'],
+      'index': 3,
+      'confirmed': true
+    });
+    await pending;
+  });
+
+  test('indexed cancellation is token and request scoped', () async {
+    expect(await player.iosCiCancelSeekItem(token), isFalse);
+    seekDelay = Completer<Object?>();
+    final pending = player.iosCiSeekItem(token, 3);
+    final failed = expectLater(pending, throwsA(isA<PlatformException>()));
+    await Future<void>.delayed(Duration.zero);
+    await expectLater(
+        player.iosCiCancelSeekItem('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'),
+        throwsStateError);
+    expect(await player.iosCiCancelSeekItem(token), isTrue);
+    await failed;
+    final seek = calls.lastWhere((call) => call.method == 'jriCiSeekItem');
+    final cancel =
+        calls.lastWhere((call) => call.method == 'jriCiCancelSeekItem');
+    expect((cancel.arguments as Map)['requestId'],
+        (seek.arguments as Map)['requestId']);
+    expect((cancel.arguments as Map)['token'], token);
+    expect(await player.iosCiCancelSeekItem(token), isFalse);
+  });
+
+  test('indexed late confirmation fails after player deactivation', () async {
+    seekDelay = Completer<Object?>();
+    final pending = player.iosCiSeekItem(token, 3);
+    final failed = expectLater(pending, throwsStateError);
+    await Future<void>.delayed(Duration.zero);
+    final seek = calls.lastWhere((call) => call.method == 'jriCiSeekItem');
+    await player.stop();
+    seekDelay!.complete({
+      'token': token,
+      'requestId': (seek.arguments as Map)['requestId'],
+      'index': 3,
+      'confirmed': true
+    });
+    await failed;
   });
 
   test('returns native records without reading extrapolated position',

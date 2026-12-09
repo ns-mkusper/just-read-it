@@ -251,6 +251,7 @@ class AudioPlayer {
   int? _iosCiSeekRequest;
   int? _iosCiSeekActivation;
   String? _iosCiSeekToken;
+  bool _iosCiSeekIsFirst = false;
   int? _iosCiActivation;
   IosCiPositionSample? _iosCiArmSample;
   IosCiPositionSample? _iosCiLastSnapshot;
@@ -781,13 +782,24 @@ class AudioPlayer {
     }
   }
 
-  /// Explicit debug-only iOS CI rewind. The native result is acknowledged only
-  /// after a real target-item seek completes; it is not an extrapolated clock.
-  Future<void> iosCiSeekFirst(String token) async {
+  /// Explicit debug-only iOS CI rewind of the first queue item. This retains
+  /// the legacy behavior of switching to that item if necessary.
+  Future<void> iosCiSeekFirst(String token) =>
+      _iosCiSeek(token, 0, first: true);
+
+  /// Rewinds the requested current, ready local item. Native confirmation is
+  /// required; this does not estimate acoustic presentation time.
+  Future<void> iosCiSeekItem(String token, int index) =>
+      _iosCiSeek(token, index, first: false);
+
+  Future<void> _iosCiSeek(String token, int index,
+      {required bool first}) async {
     if (kIsWeb || (!Platform.isIOS && !_isUnitTest())) {
       throw UnsupportedError('iOS CI only');
     }
     if (!RegExp(r'^[a-f0-9]{32}$').hasMatch(token) ||
+        index < 0 ||
+        index > 0x7fffffff ||
         _disposed ||
         !_active ||
         _nativePlatform == null ||
@@ -803,9 +815,11 @@ class AudioPlayer {
     _iosCiSeekRequest = request;
     _iosCiSeekActivation = activation;
     _iosCiSeekToken = token;
+    _iosCiSeekIsFirst = first;
     try {
       final result = await _nativePlayingChannel.invokeMethod<Object?>(
-          'jriCiSeekFirst', {'token': token, 'requestId': request});
+          first ? 'jriCiSeekFirst' : 'jriCiSeekItem',
+          {'token': token, 'requestId': request, if (!first) 'index': index});
       if (_disposed ||
           !_active ||
           _nativePlatform == null ||
@@ -815,6 +829,7 @@ class AudioPlayer {
       if (result is! Map ||
           result['token'] != token ||
           result['requestId'] != request ||
+          (!first && result['index'] != index) ||
           result['confirmed'] != true) {
         throw StateError('iOS CI rewind was not confirmed');
       }
@@ -823,11 +838,15 @@ class AudioPlayer {
       _iosCiSeekRequest = null;
       _iosCiSeekActivation = null;
       _iosCiSeekToken = null;
+      _iosCiSeekIsFirst = false;
     }
   }
 
   /// Cancels only the matching in-flight debug CI rewind, if still active.
-  Future<bool> iosCiCancelSeekFirst(String token) async {
+  Future<bool> iosCiCancelSeekFirst(String token) => iosCiCancelSeekItem(token);
+
+  /// Cancels the token- and request-matched in-flight CI rewind, if any.
+  Future<bool> iosCiCancelSeekItem(String token) async {
     if (!_iosCiSeeking) return false;
     if (token != _iosCiSeekToken) {
       throw StateError('iOS CI rewind token mismatch');
@@ -840,7 +859,8 @@ class AudioPlayer {
     }
     final request = _iosCiSeekRequest!;
     final result = await _nativePlayingChannel.invokeMethod<Object?>(
-        'jriCiCancelSeekFirst', {'token': token, 'requestId': request});
+        _iosCiSeekIsFirst ? 'jriCiCancelSeekFirst' : 'jriCiCancelSeekItem',
+        {'token': token, 'requestId': request});
     if (result is! Map ||
         result['token'] != token ||
         result['requestId'] != request ||

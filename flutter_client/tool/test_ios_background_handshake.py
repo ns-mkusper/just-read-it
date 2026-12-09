@@ -15,7 +15,7 @@ TOKEN = 'a' * 32
 def native_proof():
     def sample(event, seq, seconds, position, playing=True):
         ticks = seconds * 1_000_000_000
-        return dict(event=event, sequence=seq, positionUs=position, index=0,
+        return dict(event=event, sequence=seq, positionUs=position, index=1,
                     beforeTicks=ticks + 10, afterTicks=ticks + 20,
                     callbackTicks=ticks if event in ('background', 'foreground', 'active') else None,
                     timebaseNumer=1, timebaseDenom=1,
@@ -24,12 +24,12 @@ def native_proof():
     return dict(
         arm=sample('arm', 0, 1, 1_000_000),
         lifecycle=[sample('background', 1, 2, 2_000_000),
-                   sample('foreground', 2, 10, 10_000_000),
-                   sample('active', 3, 11, 11_000_000)],
-        paused=sample('snapshot', 4, 12, 12_000_000, False),
-        stillPaused=sample('snapshot', 5, 15, 12_000_000, False),
-        resumed=sample('snapshot', 6, 16, 12_000_000),
-        resumedProgress=sample('snapshot', 7, 17, 13_000_000),
+                   sample('foreground', 2, 11, 11_000_000),
+                   sample('active', 3, 12, 12_000_000)],
+        paused=sample('snapshot', 4, 13, 13_000_000, False),
+        stillPaused=sample('snapshot', 5, 16, 13_000_000, False),
+        resumed=sample('snapshot', 6, 17, 13_000_000),
+        resumedProgress=sample('snapshot', 7, 18, 14_000_000),
     )
 
 
@@ -96,6 +96,9 @@ class IosBackgroundHandshakeTest(unittest.TestCase):
         response = {'validatedPlaybackSource': True,
                     'playbackWavName': 'long_markdown_playback_sample_from_emulator.wav',
                     'longMarkdownFullTextLength': 500, 'longMarkdownPlaybackStartMs': 100,
+                    'longMarkdownInitialPlayback': {'generation': 2, 'index': 0, 'positionUs': 10,
+                                                    'observation': 'first-native-playing-observation'},
+                    'longMarkdownPlaybackProof': {'generation': 2, 'index': 1},
                     'iosBackgroundValidation': proof}
         path = self.root / 'build/screenshots/integration_response_data.json'
         path.write_text(json.dumps(response))
@@ -109,13 +112,13 @@ class IosBackgroundHandshakeTest(unittest.TestCase):
             result = self.run_bash(f'validate_long_response {TOKEN}')
             self.assertNotEqual(result.returncode, 0, key)
         for case in ('missing', 'item', 'sequence', 'clock', 'background',
-                     'late_foreground', 'foreground_allowance', 'paused_state', 'paused_drift', 'resume', 'callback'):
+                     'late_foreground', 'foreground_allowance', 'paused_state', 'paused_drift', 'resume', 'callback', 'short_interval', 'selected_item', 'generation'):
             changed = json.loads(json.dumps(response))
             native = changed['iosBackgroundValidation']['nativeProof']
             if case == 'missing':
                 del changed['iosBackgroundValidation']['nativeProof']
             elif case == 'item':
-                native['lifecycle'][1]['index'] = 1
+                native['lifecycle'][1]['index'] = 0
             elif case == 'sequence':
                 native['paused']['sequence'] = 3
             elif case == 'clock':
@@ -135,6 +138,12 @@ class IosBackgroundHandshakeTest(unittest.TestCase):
                 native['stillPaused']['positionUs'] += 100_001
             elif case == 'resume':
                 native['resumedProgress']['positionUs'] = native['resumed']['positionUs'] + 200_000
+            elif case == 'short_interval':
+                native['lifecycle'][1]['callbackTicks'] = 10_000_000_000
+            elif case == 'selected_item':
+                changed['longMarkdownPlaybackProof']['index'] = 2
+            elif case == 'generation':
+                changed['longMarkdownPlaybackProof']['generation'] = 3
             elif case == 'callback':
                 native['lifecycle'][0]['callbackTicks'] = None
             path.write_text(json.dumps(changed))
@@ -202,6 +211,9 @@ proof = dict(token=token, startMs=1000, afterBackgroundMs=4000,
              pauseAndResumeValidated=True, nativeProof=json.loads(os.environ['NATIVE_PROOF']))
 response = dict(validatedPlaybackSource=True, playbackWavName='long_markdown_playback_sample_from_emulator.wav',
                 longMarkdownFullTextLength=500, longMarkdownPlaybackStartMs=100,
+                longMarkdownInitialPlayback=dict(generation=2, index=0, positionUs=10,
+                    observation='first-native-playing-observation'),
+                longMarkdownPlaybackProof=dict(generation=2, index=1),
                 iosBackgroundValidation=proof)
 pathlib.Path('build/screenshots/integration_response_data.json').write_text(json.dumps(response))
 PY
@@ -215,7 +227,7 @@ PY
         observed = trace.index('background-observed')
         foreground = trace.index('launch:com.example.justReadIt')
         self.assertLess(background, observed)
-        self.assertEqual(trace[observed + 1:foreground].count('sleep:1'), 3)
+        self.assertEqual(trace[observed + 1:foreground].count('sleep:1'), 8)
         self.assertIn('screenshot', trace[observed + 1:foreground])
         self.assertLess(trace.index('ready'), trace.index('background-armed'))
         self.assertLess(trace.index('background-armed'), background)

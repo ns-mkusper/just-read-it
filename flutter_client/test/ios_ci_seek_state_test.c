@@ -9,6 +9,20 @@ static void fails_as(const JriCiSeekState *state, const char *expected) {
 }
 
 int main(void) {
+    // Indexed seeks require the requested current item. The legacy first-item
+    // path may switch items, but completion still requires identity and index.
+    assert(JriCiSeekIndexValid(3, 5, 3, true));
+    assert(!JriCiSeekIndexValid(3, 5, 2, true));
+    assert(JriCiSeekIndexValid(0, 5, 3, false));
+    assert(!JriCiSeekIndexValid(-1, 5, 3, false));
+    assert(!JriCiSeekIndexValid(5, 5, 5, false));
+    assert(!JriCiSeekIndexValid((int64_t)INT_MAX + 1, UINT64_MAX, 0, false));
+    assert(JriCiSeekSameItem(3, 5, 3, true, true));
+    assert(!JriCiSeekSameItem(3, 5, 2, true, true));
+    assert(!JriCiSeekSameItem(3, 3, 3, true, true));
+    assert(!JriCiSeekSameItem(3, 5, 3, false, true));
+    assert(!JriCiSeekSameItem(3, 5, 3, true, false));
+
     JriCiSeekState state = {0};
     JriCiSeekResolution resolution = {0};
     assert(JriCiSeekClaimResolution(&resolution));

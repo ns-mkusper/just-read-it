@@ -172,17 +172,31 @@ abstract class IosCiPositionProvider {
   Future<void> iosCiDisarm(String token);
 }
 
+abstract class IosCiIndexedSeekProvider {
+  Future<void> iosCiSeekItem(String token, int index);
+  Future<bool> iosCiCancelSeekItem(String token);
+}
+
 class JustAudioPlayerController
     implements
         AudioPlayerController,
         NativePositionSnapshotProvider,
         NativeOnsetProvider,
         NativePlaybackSignalProvider,
-        IosCiPositionProvider {
+        IosCiPositionProvider,
+        IosCiIndexedSeekProvider {
   JustAudioPlayerController([AudioPlayer? player])
       : _player = player ?? AudioPlayer();
 
   final AudioPlayer _player;
+
+  @override
+  Future<void> iosCiSeekItem(String token, int index) =>
+      _player.iosCiSeekItem(token, index);
+
+  @override
+  Future<bool> iosCiCancelSeekItem(String token) =>
+      _player.iosCiCancelSeekItem(token);
 
   @override
   Future<void> iosCiSeekFirst(String token) => _player.iosCiSeekFirst(token);
@@ -289,17 +303,27 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
     @visibleForTesting bool? useNativeHighlightSnapshots,
     @visibleForTesting bool? sourceSeekUsesMillisecondPrecision,
     @visibleForTesting Duration Function()? monotonicNow,
+    @visibleForTesting int? ciMaxQueuedAhead,
   })  : _player = player ?? JustAudioPlayerController(),
+        _ciMaxQueuedAhead = ciMaxQueuedAhead ??
+            (kDebugMode && const bool.fromEnvironment('JRI_EXPORT_TTS_WAV')
+                ? const int.fromEnvironment('JRI_CI_MAX_QUEUED_AHEAD')
+                : 0),
         _sourceSeekUsesMillisecondPrecision =
             sourceSeekUsesMillisecondPrecision ?? Platform.isAndroid,
         _monotonicNow = monotonicNow ?? _monotonicClock(),
         usesNativeHighlightSnapshots = useNativeHighlightSnapshots != false ||
             player == null ||
             player is JustAudioPlayerController {
+    if (_ciMaxQueuedAhead < 0 || _ciMaxQueuedAhead > 2) {
+      throw ArgumentError.value(_ciMaxQueuedAhead, 'ciMaxQueuedAhead');
+    }
     _player.playbackEventStream.listen(_broadcastState);
   }
 
   final AudioPlayerController _player;
+  final int _ciMaxQueuedAhead;
+  Future<void> _ciAppendTail = Future<void>.value();
   String? _iosCiToken;
   int? _iosCiGeneration;
   int _iosCiEpoch = 0;
@@ -559,6 +583,17 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
       return false;
     }
     return true;
+  }
+
+  /// Reads an actual native snapshot for CI playback proof without extrapolation.
+  @visibleForTesting
+  Future<NativePositionSnapshot?> readNativePlaybackSnapshotForCi() async {
+    if (!kDebugMode) throw StateError('Native CI snapshot is debug only');
+    final result = await _readNativePositionSnapshot(_diagnosticSnapshotLane);
+    if (result == null || !_isCurrentSnapshot(result, stage: 'delivery')) {
+      return null;
+    }
+    return result.snapshot;
   }
 
   /// A null result means that no current, ready native position is available.
@@ -1057,6 +1092,71 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
   Stream<bool> get playbackIntentChanges => _playbackIntentChanges.stream;
   bool _playbackDesired = true;
   int _sourceGeneration = 0;
+  ({int generation, int firstChunk, String message})? _queueFailure;
+
+  /// Identity of the current source; callers must capture it when starting a queue.
+  int get queueGeneration => _sourceGeneration;
+
+  @visibleForTesting
+  int get queuePositionRevisionForCi => _positionIntentRevision;
+
+  bool isCurrentQueueGeneration(int generation) =>
+      generation == _sourceGeneration &&
+      !_sourceInvalidated &&
+      _activePlaylist != null;
+
+  /// Reads a queued local file for CI inspection. This is not playback proof.
+  /// The caller must separately confirm native playback of this exact item.
+  @visibleForTesting
+  Future<Uint8List> readQueueWavForCi({
+    required int generation,
+    required int index,
+    Future<Uint8List> Function(File)? readForTesting,
+  }) async {
+    if (!kDebugMode) throw StateError('Queue WAV inspection is debug only');
+    final playlist = _activePlaylist;
+    if (!isCurrentQueueGeneration(generation) ||
+        playlist == null ||
+        index < 0 ||
+        index >= playlist.children.length) {
+      throw StateError('Queue WAV source is not current');
+    }
+    final source = playlist.children[index];
+    if (source is! UriAudioSource || source.uri.scheme != 'file') {
+      throw StateError('Queue WAV must be a local file source');
+    }
+    final file = File.fromUri(source.uri);
+    final data = await (readForTesting?.call(file) ?? file.readAsBytes());
+    if (!isCurrentQueueGeneration(generation) ||
+        !identical(_activePlaylist, playlist) ||
+        index >= playlist.children.length ||
+        !identical(playlist.children[index], source)) {
+      throw StateError('Queue WAV source changed during read');
+    }
+    return Uint8List.fromList(data).asUnmodifiableView();
+  }
+
+  /// Wake seeks for the failed and later chunks, but never poison a replacement queue.
+  void failWordChunksFrom(int firstChunk,
+      {required int generation, required String message}) {
+    if (firstChunk < 0 || !isCurrentQueueGeneration(generation)) return;
+    final old = _queueFailure;
+    if (old == null ||
+        old.generation != generation ||
+        firstChunk < old.firstChunk) {
+      _queueFailure =
+          (generation: generation, firstChunk: firstChunk, message: message);
+    }
+    _queueChanges.add(null);
+  }
+
+  bool _wordChunkFailed(int index) {
+    final failure = _queueFailure;
+    return failure != null &&
+        failure.generation == _sourceGeneration &&
+        index >= failure.firstChunk;
+  }
+
   // Playback events invalidate snapshots but are not necessarily new commands.
   int _positionIntentRevision = 0;
   bool _sourceInvalidated = false;
@@ -1118,6 +1218,8 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
     _sourceGeneration++;
     _resetOnsetMarkers();
     _sourceInvalidated = true;
+    _queueFailure = null;
+    _queueChanges.add(null);
     _speedOverridePending = false;
     setPlaybackDesired(false, notify: false);
   }
@@ -1199,35 +1301,90 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
     return duration;
   }
 
+  Future<bool> _waitForCiQueueCapacity(
+      ConcatenatingAudioSource playlist, int generation) async {
+    if (_ciMaxQueuedAhead == 0) return true;
+    final ready = Completer<bool>();
+    void check() {
+      if (ready.isCompleted) return;
+      if (generation != _sourceGeneration ||
+          _sourceInvalidated ||
+          !identical(_activePlaylist, playlist)) {
+        ready.complete(false);
+        return;
+      }
+      final index = _player.currentIndex;
+      if (index != null &&
+          index >= 0 &&
+          index < playlist.children.length &&
+          playlist.children.length - index - 1 < _ciMaxQueuedAhead) {
+        ready.complete(true);
+      }
+    }
+
+    final changes = _queueChanges.stream.listen((_) => check());
+    final indices = _player.currentIndexStream.listen((_) => check(),
+        onError: (Object error, StackTrace stack) {
+      if (!ready.isCompleted) ready.completeError(error, stack);
+    });
+    check();
+    try {
+      return await ready.future.timeout(const Duration(minutes: 2));
+    } finally {
+      await changes.cancel();
+      await indices.cancel();
+    }
+  }
+
   Future<void> appendFileToQueue(File file) async {
     final playlist = _activePlaylist;
     final generation = _sourceGeneration;
     if (playlist == null) return;
-    await playlist.add(AudioSource.uri(file.uri));
-    if (generation != _sourceGeneration) return;
-    debugPrint('JRI_PLAYLIST_CHUNK_APPENDED count=${playlist.children.length}');
-    // Timings can arrive before their item exists natively.
-    _flushOnsetMarkers();
-    // A buffer-gap seek runs in this queue, after an in-flight CI rewind.
-    await _queuePosition(() async {
-      if (_playbackDesired &&
-          generation == _sourceGeneration &&
-          identical(_activePlaylist, playlist) &&
-          _player.processingState == ProcessingState.completed &&
-          _player.currentIndex != null) {
-        await _seekPlayer(Duration.zero, index: playlist.children.length - 1);
-        if (!await _synchronizePlaybackSpeed(generation)) return;
-        if (_playbackDesired &&
-            generation == _sourceGeneration &&
-            identical(_activePlaylist, playlist)) {
-          unawaited(_player.play());
-          debugPrint(
-            'JRI_PLAYLIST_RESUMED_AFTER_BUFFER_GAP index=${playlist.children.length - 1}',
-          );
+    Completer<void>? turn;
+    if (_ciMaxQueuedAhead > 0) {
+      final previous = _ciAppendTail;
+      turn = Completer<void>();
+      _ciAppendTail = turn.future;
+      await previous;
+    }
+    try {
+      if (_ciMaxQueuedAhead > 0) {
+        if (!await _waitForCiQueueCapacity(playlist, generation)) return;
+        if (!isCurrentQueueGeneration(generation) ||
+            !identical(_activePlaylist, playlist)) {
+          return;
         }
       }
-    }, changesPositionIntent: false);
-    _queueChanges.add(null);
+      await playlist.add(AudioSource.uri(file.uri));
+      if (generation != _sourceGeneration) return;
+      debugPrint(
+          'JRI_PLAYLIST_CHUNK_APPENDED count=${playlist.children.length}');
+      // Timings can arrive before their item exists natively.
+      _flushOnsetMarkers();
+      // A buffer-gap seek runs in this queue, after an in-flight CI rewind.
+      await _queuePosition(() async {
+        if (_playbackDesired &&
+            generation == _sourceGeneration &&
+            identical(_activePlaylist, playlist) &&
+            _player.processingState == ProcessingState.completed &&
+            _player.currentIndex != null) {
+          await _seekPlayer(Duration.zero,
+              index: playlist.children.length - 1);
+          if (!await _synchronizePlaybackSpeed(generation)) return;
+          if (_playbackDesired &&
+              generation == _sourceGeneration &&
+              identical(_activePlaylist, playlist)) {
+            unawaited(_player.play());
+            debugPrint(
+              'JRI_PLAYLIST_RESUMED_AFTER_BUFFER_GAP index=${playlist.children.length - 1}',
+            );
+          }
+        }
+      }, changesPositionIntent: false);
+      _queueChanges.add(null);
+    } finally {
+      turn?.complete();
+    }
   }
 
   Future<void> _playSource(
@@ -1243,6 +1400,8 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
     _invalidateNativeSnapshot(clearHighlight: true);
     final generation = ++_sourceGeneration;
     _resetOnsetMarkers();
+    _queueFailure = null;
+    _queueChanges.add(null);
     if (!_speedOverridePending) {
       _desiredSpeed = speed.clamp(0.5, 3.0).toDouble();
     }
@@ -1336,6 +1495,80 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
     }
     debugPrint('JRI_PLAYBACK_WAV_PATH=${file.path}');
     debugPrint('JRI_PLAYBACK_WAV_READY');
+  }
+
+  /// Rewinds only the selected current queue item through native iOS CI proof.
+  Future<bool> seekIosCiItem(String token, int index,
+      {required int generation, bool Function()? isCancelled}) {
+    final provider = _player;
+    final playlist = _activePlaylist;
+    if (provider is! IosCiIndexedSeekProvider) {
+      throw UnsupportedError('Indexed iOS CI rewind is unavailable');
+    }
+    if (playlist == null ||
+        !isCurrentQueueGeneration(generation) ||
+        index < 0 ||
+        index >= playlist.children.length ||
+        provider.currentIndex != index) {
+      return Future.value(false);
+    }
+    final source = playlist.children[index];
+    if (source is! UriAudioSource || source.uri.scheme != 'file') {
+      return Future.value(false);
+    }
+    _highlightStopped = false;
+    _invalidateNativeSnapshot(clearHighlight: true);
+    final speedRevision = _speedRevision;
+    final speedPending = _pendingSpeedOperations != 0;
+    final intent = ++_positionIntentRevision;
+    bool current() =>
+        isCurrentQueueGeneration(generation) &&
+        identical(_activePlaylist, playlist) &&
+        index < playlist.children.length &&
+        identical(playlist.children[index], source) &&
+        provider.currentIndex == index &&
+        intent == _positionIntentRevision &&
+        speedRevision == _speedRevision &&
+        _pendingSpeedOperations == 0 &&
+        !provider.playing &&
+        !(isCancelled?.call() ?? false);
+    return _queuePosition(() async {
+      if (!current() ||
+          speedPending ||
+          provider.processingState != ProcessingState.ready) {
+        return false;
+      }
+      var playbackChanged = false;
+      var itemChanged = false;
+      final playing = provider.playingStream.listen((value) {
+        if (value) playbackChanged = true;
+      }, onError: (Object _, StackTrace __) {
+        playbackChanged = true;
+      });
+      final indices = provider.currentIndexStream.listen((value) {
+        if (value != index) itemChanged = true;
+      }, onError: (Object _, StackTrace __) {
+        itemChanged = true;
+      });
+      try {
+        await (provider as IosCiIndexedSeekProvider)
+            .iosCiSeekItem(token, index);
+      } finally {
+        await playing.cancel();
+        await indices.cancel();
+      }
+      return current() && !playbackChanged && !itemChanged;
+    }, changesPositionIntent: false);
+  }
+
+  /// Cancels the matching in-flight indexed rewind without waiting on the queue.
+  Future<bool> cancelIosCiItem(String token) {
+    final provider = _player;
+    if (provider is! IosCiIndexedSeekProvider) {
+      throw UnsupportedError('Indexed iOS CI rewind is unavailable');
+    }
+    _positionIntentRevision++;
+    return (provider as IosCiIndexedSeekProvider).iosCiCancelSeekItem(token);
   }
 
   /// Explicit debug-only CI rewind; ordinary seek operations are unchanged.
@@ -1588,6 +1821,8 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
     _sourceGeneration++;
     _resetOnsetMarkers();
     _sourceInvalidated = true;
+    _queueFailure = null;
+    _queueChanges.add(null);
     _speedOverridePending = false;
     _playbackDesired = false;
     await _queuePosition(() async {
@@ -1617,22 +1852,30 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
   bool isWordChunkAvailable(int? chunkIndex) {
     final playlist = _activePlaylist;
     if (playlist == null || chunkIndex == null) return true;
+    if (_wordChunkFailed(chunkIndex)) return false;
     return chunkIndex >= 0 && chunkIndex < playlist.children.length;
   }
 
   Future<bool> waitForWordChunk(int chunkIndex, Future<void> cancelled) async {
     final playlist = _activePlaylist;
-    if (playlist == null || isWordChunkAvailable(chunkIndex)) return true;
+    final generation = _sourceGeneration;
+    if (playlist == null) return true;
     final ready = Completer<bool>();
-    late final StreamSubscription<void> subscription;
-    subscription = _queueChanges.stream.listen((_) {
+    void check() {
       if (ready.isCompleted) return;
-      if (!identical(_activePlaylist, playlist)) {
+      if (generation != _sourceGeneration ||
+          _sourceInvalidated ||
+          !identical(_activePlaylist, playlist)) {
         ready.complete(false);
+      } else if (_wordChunkFailed(chunkIndex)) {
+        ready.completeError(StateError(_queueFailure!.message));
       } else if (isWordChunkAvailable(chunkIndex)) {
         ready.complete(true);
       }
-    });
+    }
+
+    final subscription = _queueChanges.stream.listen((_) => check());
+    check();
     try {
       return await Future.any<bool>([
         ready.future,
@@ -1685,6 +1928,9 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
           return false;
         }
         resetStopSequence();
+        if (chunkIndex != null && _wordChunkFailed(chunkIndex)) {
+          throw StateError(_queueFailure!.message);
+        }
         final playlist = _activePlaylist;
         if (playlist == null) {
           await _seekPlayer(position);

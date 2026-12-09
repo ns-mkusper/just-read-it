@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../services/markdown_reading_preference.dart';
 import '../services/model_repository.dart';
 import '../services/tts_service.dart';
 
@@ -10,16 +11,21 @@ class ModelSelectorCard extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final config = ref.watch(ttsConfigProvider);
-    return Card(
-      child: ListTile(
-        title: const Text('Voice Model'),
-        subtitle: Text(
-          config.voice.displayName,
-          key: const Key('voice.current'),
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Card(
+          child: ListTile(
+            title: const Text('Voice Model'),
+            subtitle: Text(
+              config.voice.displayName,
+              key: const Key('voice.current'),
+            ),
+            trailing: const Icon(Icons.keyboard_voice_outlined),
+            onTap: () => _openVoiceSheet(context, ref),
+          ),
         ),
-        trailing: const Icon(Icons.keyboard_voice_outlined),
-        onTap: () => _openVoiceSheet(context, ref),
-      ),
+      ],
     );
   }
 
@@ -47,6 +53,63 @@ class ModelSelectorCard extends ConsumerWidget {
         SnackBar(content: Text('Voice set to ${selection.displayName}')),
       );
     }
+  }
+}
+
+/// Applies to any formatting syntax the parser recognizes, currently Markdown.
+class FormattingModeControl extends ConsumerWidget {
+  const FormattingModeControl({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final mode = ref.watch(markdownReadingModeProvider);
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: InputDecorator(
+          decoration: const InputDecoration(
+            labelText: 'Formatting',
+            border: OutlineInputBorder(),
+            isDense: true,
+          ),
+          child: Semantics(
+            label: 'Formatting',
+            child: DropdownButtonHideUnderline(
+              child: DropdownButton<MarkdownReadingMode>(
+                key: const Key('markdown.reading_mode'),
+                value: mode,
+                isExpanded: true,
+                items: const [
+                  DropdownMenuItem(
+                    value: MarkdownReadingMode.formatted,
+                    child: Text('Read as formatted (default)'),
+                  ),
+                  DropdownMenuItem(
+                    value: MarkdownReadingMode.literal,
+                    child: Text('Read literally'),
+                  ),
+                ],
+                onChanged: (value) async {
+                  if (value == null) return;
+                  try {
+                    await ref
+                        .read(markdownReadingModeProvider.notifier)
+                        .setMode(value);
+                  } catch (_) {
+                    if (context.mounted) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(
+                            content: Text('Could not save Formatting setting')),
+                      );
+                    }
+                  }
+                },
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
   }
 }
 

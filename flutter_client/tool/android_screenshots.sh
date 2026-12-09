@@ -41,7 +41,13 @@ capture_android_media_sessions() {
 assert_android_playback_state() {
   local path="$1"
   local expected="$2"
-  if ! grep -Eq "state=PlaybackState.*state=$expected" "$path"; then
+  if ! awk -v expected="$expected" '
+    /^    [^ ]/ { in_session = 0 }
+    /^      package=com[.]example[.]just_read_it[[:space:]]*$/ { in_session = 1 }
+    in_session && /^      state=PlaybackState/ &&
+        $0 ~ ("state=([A-Z_]+[(])?" expected "([,)]|$)") { found = 1 }
+    END { exit !found }
+  ' "$path"; then
     echo "Expected Android media session playback state=$expected in $path" >&2
     cat "$path" >&2 || true
     return 1
@@ -73,7 +79,7 @@ run_long_markdown_drive_with_background_controls() {
     --dart-define=JRI_EXPORT_TTS_WAV=true \
     --dart-define=JRI_DEFAULT_VOICE_ID=android-system \
     --dart-define=JRI_ENABLE_IMPORT_PATH_DIALOG=true \
-    --dart-define=JRI_DISABLE_BACKGROUND_TTS_QUEUE=true \
+    --dart-define=JRI_CI_MAX_QUEUED_AHEAD=1 \
     --dart-define=JRI_LONG_DOC_WAV_TIMEOUT_MINUTES=10 \
     --dart-define=JRI_VALIDATE_BACKGROUND_MEDIA=true \
     --dart-define=JRI_BACKGROUND_MEDIA_EXTERNAL_CONTROLS=false \
@@ -83,14 +89,17 @@ run_long_markdown_drive_with_background_controls() {
   local drive_pid=$!
 
   wait_for_log "JRI_BACKGROUND_VALIDATION_READY" 600
-  timeout 5s adb -s emulator-5554 shell input keyevent KEYCODE_HOME >/dev/null 2>&1 || true
+  timeout 5s adb -s emulator-5554 shell input keyevent KEYCODE_HOME >/dev/null 2>&1
   sleep 3
   capture_android_media_sessions build/screenshots/background-android-playing.txt
   assert_android_playback_state build/screenshots/background-android-playing.txt 3
-  echo "JRI_BACKGROUND_PLAYBACK_CONTINUED source=android-media-session" >> build/screenshots/flutter-run.log
+  wait_for_log "JRI_ANDROID_BACKGROUND_PROOF_VALIDATED" 120
+  capture_android_media_sessions build/screenshots/background-android-playing-after.txt
+  assert_android_playback_state build/screenshots/background-android-playing-after.txt 3
+  echo "JRI_BACKGROUND_PLAYBACK_CONTINUED source=android-native-queue-and-media-session" >> build/screenshots/flutter-run.log
 
   timeout 5s adb -s emulator-5554 exec-out screencap -p > build/screenshots/background-android-home.png || true
-  timeout 10s adb -s emulator-5554 shell monkey -p com.example.just_read_it -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 || true
+  timeout 10s adb -s emulator-5554 shell monkey -p com.example.just_read_it -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1
 
   wait_for_log "JRI_BACKGROUND_REMOTE_PAUSE_READY" 120
   wait_for_log "JRI_BACKGROUND_REMOTE_PAUSE_VALIDATED" 60
@@ -102,12 +111,8 @@ run_long_markdown_drive_with_background_controls() {
   local drive_status=0
   wait "$drive_pid" || drive_status=$?
   if (( drive_status != 0 )); then
-    if grep -q "All tests passed" build/screenshots/flutter-run.log && \
-       grep -q "JRI_LONG_DOC_FULL_TEXT_PLAYBACK_VALIDATED" build/screenshots/flutter-run.log; then
-      echo "flutter drive exited $drive_status after validated tests; continuing" >&2
-    else
-      return "$drive_status"
-    fi
+    echo "Long Markdown flutter drive failed with status $drive_status" >&2
+    return "$drive_status"
   fi
 }
 
@@ -153,6 +158,66 @@ for marker in JRI_FLITE_FIDELITY_VALIDATED JRI_FLITE_LATER_CHUNK_SEEK_VALIDATED 
     exit 1
   fi
 done
+
+# The dedicated driver retains the full trace on both success and failure.
+# Its exit status confirms that the strict test, including both taps, completed.
+markdown_log=$(mktemp build/screenshots/markdown-flite-run.XXXXXX.log)
+markdown_start=$(mktemp build/screenshots/markdown-flite-start.XXXXXX)
+markdown_trace=build/markdown_flite_timing/trace.json
+if flutter drive \
+  --driver=test_driver/markdown_flite_timing.dart \
+  --target=integration_test/markdown_flite_timing_test.dart \
+  --profile \
+  -d emulator-5554 \
+  > "$markdown_log" 2>&1; then
+  markdown_status=0
+else
+  markdown_status=$?
+fi
+cat "$markdown_log" >> build/screenshots/flutter-run.log
+if [[ -f "$markdown_trace" && "$markdown_trace" -nt "$markdown_start" ]]; then
+  cp "$markdown_trace" build/screenshots/markdown-flite-timing-trace.json.txt
+else
+  echo "Markdown Flite did not produce a fresh trace" >&2
+  markdown_status=1
+fi
+rm "$markdown_start"
+if (( markdown_status != 0 )); then
+  cat "$markdown_log" >&2
+  exit "$markdown_status"
+fi
+if ! grep -Fq 'All tests passed.' "$markdown_log"; then
+  echo "Markdown Flite driver did not confirm all tests passed" >&2
+  exit 1
+fi
+python3 - build/screenshots/markdown-flite-timing-trace.json.txt <<'PY'
+import json
+import math
+import statistics
+import sys
+
+with open(sys.argv[1], encoding='utf-8') as f:
+    report = json.load(f)['markdownFliteTiming']
+phases = report['phases']
+if set(phases) != {'1.0x', '1.5x', '2.0x'}:
+    raise SystemExit('Markdown Flite phases are incomplete')
+for name in ('1.0x', '1.5x', '2.0x'):
+    phase = phases[name]
+    trace = phase['trace']
+    analysis = phase['analysis']
+    offsets = analysis['offsetsMs']
+    if (not trace['enabled'] or trace['dropped'] != 0 or
+            trace['attributionErrors'] or analysis['errors'] or
+            len(offsets) < 4 or
+            any(not isinstance(x, (int, float)) or not math.isfinite(x) or
+                x < -30 or x > 50 for x in offsets) or
+            statistics.median(abs(x) for x in offsets) >= 20):
+        raise SystemExit(f'Markdown Flite trace failed validation at {name}')
+    print(f"{name}: samples={len(offsets)} unavailable={analysis['unavailable']} "
+          f"blackouts={analysis['blackouts']} "
+          f"reappearances={analysis['reappearances']}")
+PY
+echo "JRI_MARKDOWN_FLITE_TIMING_VALIDATED" >> build/screenshots/flutter-run.log
 
 flutter drive \
   --driver=test_driver/integration_test.dart \

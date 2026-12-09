@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:audio_service/audio_service.dart' show AudioProcessingState;
 import 'package:material_ui/material_ui.dart';
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -12,6 +13,8 @@ import 'package:integration_test/integration_test.dart';
 import 'package:just_audio/just_audio.dart' show IosCiPositionSample;
 import 'package:just_read_it/main.dart' as app;
 import 'package:just_read_it/services/audio_handler.dart';
+import 'package:just_read_it/services/tts_service.dart'
+    show wordChunkDurationsProvider;
 import 'package:just_read_it/ui/player_screen.dart';
 import 'package:path_provider/path_provider.dart';
 
@@ -56,14 +59,38 @@ void main() {
     // speed slider has its own widget coverage; dragging it here can be flaky
     // on slow emulators after theme/layout changes because the scrollable
     // editor may settle with another control under the pointer.
-    final wavFile = File('${tempDir.path}/just_read_it_playback_sample.wav');
     final launchTimer = Stopwatch()..start();
     await tester.pumpWidget(
       ProviderScope(
         child: MaterialApp(home: PlayerScreen(text: importedText)),
       ),
     );
-    await _pumpUntilFound(tester, find.text('Streaming Playback'),
+    final container = ProviderScope.containerOf(
+      tester.element(find.byType(PlayerScreen)),
+    );
+    final handler = await container.read(audioHandlerProvider);
+    const startupTimeout = Duration(seconds: 60);
+    final startupWatch = Stopwatch()..start();
+    await _pumpUntil(
+        tester,
+        () =>
+            handler.isSourceReady &&
+            handler.isPlaying &&
+            handler.currentIndex == 0,
+        timeout: startupTimeout);
+    final startupRemaining = startupTimeout - startupWatch.elapsed;
+    if (startupRemaining <= Duration.zero) {
+      throw TimeoutException('Initial playback startup deadline expired');
+    }
+    final initial = await tester.runAsync(
+        () => captureInitialNativePlayback(handler, timeout: startupRemaining));
+    if (initial == null) {
+      throw StateError('Initial native playback was not observed');
+    }
+    final playbackStartMs = launchTimer.elapsedMilliseconds;
+    debugPrint('JRI_LONG_DOC_PLAYBACK_STARTED_AFTER_MS=$playbackStartMs '
+        'source=first-native-playing-observation index=0');
+    await _pumpUntilFound(tester, find.byKey(const Key('player.seekbar')),
         timeout: const Duration(seconds: 60));
     await _pumpUntilFound(tester, find.byKey(const Key('player.status')),
         timeout: const Duration(seconds: 10));
@@ -84,13 +111,14 @@ void main() {
       'JRI_LONG_DOC_WAV_TIMEOUT_MINUTES',
       defaultValue: 2,
     );
-    await _pumpUntil(
+    final played = await _capturePlayedLongQueueWav(
       tester,
-      () => wavFile.existsSync() && wavFile.lengthSync() > 100000,
+      handler,
       timeout: Duration(minutes: wavTimeoutMinutes.clamp(2, 12)),
     );
-    final playbackStartMs = launchTimer.elapsedMilliseconds;
-    debugPrint('JRI_LONG_DOC_PLAYBACK_STARTED_AFTER_MS=$playbackStartMs');
+    if (played.generation != initial.generation) {
+      throw StateError('Playback queue changed after initial observation');
+    }
     final highlightFinder = find.byKey(const Key('player.highlight.rich_text'));
     expect(highlightFinder, findsOneWidget);
     final highlightedText =
@@ -98,13 +126,9 @@ void main() {
     expect(highlightedText, contains('long-form markdown fixture'));
     expect(highlightedText, contains('See you at the end'));
 
-    await _pumpUntil(
-      tester,
-      () => wavFile.existsSync() && wavFile.lengthSync() > 100000,
-      timeout: const Duration(seconds: 5),
-    );
     debugPrint(
-      'JRI_LONG_DOC_PLAYBACK_PROOF_MS=${launchTimer.elapsedMilliseconds}',
+      'JRI_LONG_DOC_PLAYBACK_PROOF_MS=${launchTimer.elapsedMilliseconds} '
+      'index=${played.index} generation=${played.generation}',
     );
     await tester.tap(find.byKey(const Key('player.pause')));
     await _pumpUntilFound(tester, find.text('Play'),
@@ -129,10 +153,11 @@ void main() {
       'JRI_VALIDATE_BACKGROUND_MEDIA',
     );
     if (validateBackgroundMedia) {
-      await _validateBackgroundPlaybackAndControls(tester, binding);
+      await _validateBackgroundPlaybackAndControls(tester, binding,
+          selectedIndex: played.index, generation: played.generation);
     }
 
-    final bytes = await wavFile.readAsBytes();
+    final bytes = played.wav.bytes;
     _validateWav(bytes);
     binding.reportData ??= <String, dynamic>{};
     binding.reportData!['playbackWavBase64'] = base64Encode(bytes);
@@ -141,12 +166,361 @@ void main() {
     binding.reportData!['validatedPlaybackSource'] = true;
     binding.reportData!['longMarkdownFullTextLength'] = importedText.length;
     binding.reportData!['longMarkdownPlaybackStartMs'] = playbackStartMs;
+    binding.reportData!['longMarkdownInitialPlayback'] = {
+      'generation': initial.generation,
+      'index': 0,
+      'positionUs': initial.position.inMicroseconds,
+      'observation': 'first-native-playing-observation',
+    };
+    binding.reportData!['longMarkdownPlaybackProof'] = {
+      'generation': played.generation,
+      'index': played.index,
+      'startUs': played.start.inMicroseconds,
+      'endUs': played.end.inMicroseconds,
+      'wavBytes': played.wav.bytes.length,
+    };
     debugPrint(
         'JRI_LONG_DOC_FULL_TEXT_PLAYBACK_VALIDATED bytes=${bytes.length}');
 
     await tester.tap(find.byKey(const Key('player.stop')));
     await tester.pump(const Duration(milliseconds: 500));
   });
+}
+
+Future<({int generation, Duration position})> captureInitialNativePlayback(
+    TtsAudioHandler handler,
+    {Duration timeout = const Duration(seconds: 60),
+    Future<NativePositionSnapshot?> Function(int generation)?
+        readForTesting}) async {
+  final generation = handler.queueGeneration;
+  final revision = handler.queuePositionRevisionForCi;
+  bool current() =>
+      handler.isCurrentQueueGeneration(generation) &&
+      handler.queuePositionRevisionForCi == revision &&
+      handler.currentIndex == 0 &&
+      handler.isPlaying;
+  if (!current()) throw StateError('Initial playback item is not current');
+  final watch = Stopwatch()..start();
+  Duration remaining() {
+    final value = timeout - watch.elapsed;
+    if (value <= Duration.zero) {
+      throw TimeoutException('No fresh initial native playing sample', timeout);
+    }
+    return value;
+  }
+
+  Duration position;
+  if (Platform.isIOS) {
+    const configured = String.fromEnvironment('JRI_IOS_BACKGROUND_TOKEN');
+    final token = configured.isEmpty
+        ? 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+        : '${configured.startsWith('a') ? 'b' : 'a'}${configured.substring(1)}';
+    position = await waitForInitialIosPlayback(
+      isCurrent: current,
+      timeout: remaining(),
+      arm: () => armSelectedIosRecorder(
+          handler: handler,
+          generation: generation,
+          index: 0,
+          arm: () => handler.armIosCiPositionRecorder(token),
+          disarm: () => handler.disarmIosCiPositionRecorder(token)),
+      read: () => handler.readIosCiPosition(token),
+      disarm: () => handler.disarmIosCiPositionRecorder(token),
+    );
+  } else {
+    while (true) {
+      if (!current()) {
+        throw StateError('Initial playback changed during native observation');
+      }
+      final readTimeout = remaining();
+      final sample = await (readForTesting == null
+              ? handler.readNativePlaybackSnapshotForCi()
+              : readForTesting(generation))
+          .timeout(readTimeout);
+      remaining();
+      if (!current()) {
+        throw StateError('Initial playback changed during native observation');
+      }
+      if (sample != null) {
+        if (sample.index != 0 || sample.position.isNegative) {
+          throw StateError('Initial native playback sample is invalid');
+        }
+        if (sample.isPlaying) {
+          position = sample.position;
+          break;
+        }
+      }
+      final left = remaining();
+      await Future<void>.delayed(left < const Duration(milliseconds: 20)
+          ? left
+          : const Duration(milliseconds: 20));
+    }
+  }
+  remaining();
+  if (!current()) {
+    throw StateError('Initial playback changed during native observation');
+  }
+  return (generation: generation, position: position);
+}
+
+Future<Duration> waitForInitialIosPlayback({
+  required bool Function() isCurrent,
+  required Duration timeout,
+  required Future<IosCiPositionSample> Function() arm,
+  required Future<IosCiPositionSample> Function() read,
+  required Future<void> Function() disarm,
+}) async {
+  final watch = Stopwatch()..start();
+  Duration remaining() {
+    final left = timeout - watch.elapsed;
+    if (left <= Duration.zero) {
+      throw TimeoutException('No fresh initial iOS playing sample', timeout);
+    }
+    return left;
+  }
+
+  if (!isCurrent()) throw StateError('Initial iOS playback is not current');
+  final request = Stopwatch()..start();
+  final pendingArm = arm();
+  IosCiPositionSample sample;
+  try {
+    sample = await pendingArm.timeout(remaining());
+  } on TimeoutException {
+    unawaited(pendingArm.then((_) => disarm()).catchError((Object _) {}));
+    rethrow;
+  }
+  try {
+    IosCiPositionSample? previous;
+    while (true) {
+      remaining();
+      if (!isCurrent()) throw StateError('Initial iOS playback changed');
+      if (sample.event != (previous == null ? 'arm' : 'snapshot') ||
+          sample.index != 0 ||
+          sample.position.isNegative ||
+          sample.sequence < 0 ||
+          sample.beforeTicks < 0 ||
+          sample.afterTicks < sample.beforeTicks ||
+          sample.timebaseNumer <= 0 ||
+          sample.timebaseDenom <= 0 ||
+          !sample.rate.isFinite ||
+          sample.rate < 0 ||
+          sample.rate > 3 ||
+          sample.timeControlStatus < 0 ||
+          sample.timeControlStatus > 2 ||
+          (previous != null &&
+              (sample.sequence <= previous.sequence ||
+                  sample.beforeTicks < previous.afterTicks ||
+                  sample.timebaseNumer != previous.timebaseNumer ||
+                  sample.timebaseDenom != previous.timebaseDenom))) {
+        throw StateError('Invalid or stale initial iOS native sample');
+      }
+      if (request.elapsed <= TtsAudioHandler.snapshotFreshnessBudget &&
+          sample.timeControlStatus == 2 &&
+          sample.rate > 0) {
+        return sample.position;
+      }
+      previous = sample;
+      final left = remaining();
+      await Future<void>.delayed(left < const Duration(milliseconds: 20)
+          ? left
+          : const Duration(milliseconds: 20));
+      if (!isCurrent()) throw StateError('Initial iOS playback changed');
+      final readTimeout = remaining();
+      request
+        ..reset()
+        ..start();
+      sample = await read().timeout(readTimeout);
+    }
+  } finally {
+    await disarm();
+  }
+}
+
+class _PlayedLongQueueWav {
+  const _PlayedLongQueueWav(
+      this.generation, this.index, this.wav, this.start, this.end);
+  final int generation;
+  final int index;
+  final LongPlaybackWav wav;
+  final Duration start;
+  final Duration end;
+}
+
+Future<_PlayedLongQueueWav> _capturePlayedLongQueueWav(
+    WidgetTester tester, TtsAudioHandler handler,
+    {required Duration timeout}) async {
+  final watch = Stopwatch()..start();
+  int? generation;
+  final skipped = <int>{};
+  while (watch.elapsed < timeout) {
+    await tester.pump(const Duration(milliseconds: 200));
+    if (!handler.isSourceReady) continue;
+    if (generation == null) {
+      final candidate = handler.queueGeneration;
+      if (!handler.isCurrentQueueGeneration(candidate)) continue;
+      generation = candidate;
+    }
+    if (!handler.isCurrentQueueGeneration(generation)) {
+      throw StateError('Playback queue changed during long WAV selection');
+    }
+    final index = handler.currentIndex;
+    if (!handler.isPlaying ||
+        index == null ||
+        index < 1 ||
+        skipped.contains(index) ||
+        !handler.isWordChunkAvailable(index)) {
+      continue;
+    }
+    final bytes = await tester.runAsync(
+        () => handler.readQueueWavForCi(generation: generation!, index: index));
+    if (bytes == null) throw StateError('Queue WAV read did not complete');
+    if (bytes.length <= 100000) {
+      skipped.add(index);
+      debugPrint(
+          'JRI_LONG_DOC_SKIPPED_SHORT_ITEM index=$index bytes=${bytes.length}');
+      continue;
+    }
+    final wav = validateLongPlaybackWav(bytes);
+    if (Platform.isIOS && wav.frameCount < wav.sampleRate * 20) {
+      skipped.add(index);
+      debugPrint('JRI_LONG_DOC_SKIPPED_SHORT_DURATION index=$index');
+      continue;
+    }
+    if (handler.currentIndex != index ||
+        !handler.isCurrentQueueGeneration(generation)) {
+      throw StateError('Playback item changed while selecting the WAV');
+    }
+    final positionRevision = handler.queuePositionRevisionForCi;
+    final interval = await tester.runAsync(
+        () => _proveCurrentQueuePlayback(handler, generation!, index));
+    if (interval == null) {
+      throw StateError('Native playback proof did not complete');
+    }
+    wav.expectPlayedAudio(interval.start, interval.end);
+    final reread = await tester.runAsync(
+        () => handler.readQueueWavForCi(generation: generation!, index: index));
+    if (reread == null ||
+        !listEquals(reread, wav.bytes) ||
+        !handler.isCurrentQueueGeneration(generation) ||
+        handler.queuePositionRevisionForCi != positionRevision ||
+        handler.currentIndex != index) {
+      throw StateError('Playback WAV or item changed during proof');
+    }
+    return _PlayedLongQueueWav(
+        generation, index, wav, interval.start, interval.end);
+  }
+  throw TimeoutException('No played long WAV became available', timeout);
+}
+
+Future<NativePositionSnapshot> _freshPlayingSnapshot(
+    TtsAudioHandler handler, int generation,
+    {int? expectedIndex}) async {
+  final deadline = Stopwatch()..start();
+  while (deadline.elapsed < const Duration(seconds: 3)) {
+    final sample = await handler.readNativePlaybackSnapshotForCi();
+    if (sample != null) {
+      if ((expectedIndex != null && sample.index != expectedIndex) ||
+          !sample.isPlaying ||
+          !handler.isCurrentQueueGeneration(generation)) {
+        throw StateError('Native playback item changed during proof');
+      }
+      return sample;
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+  }
+  throw StateError('No fresh native playback snapshot');
+}
+
+Duration nativeQueuePosition(
+    NativePositionSnapshot snapshot, List<Duration> durations) {
+  if (snapshot.index < 0 ||
+      snapshot.index >= durations.length ||
+      snapshot.position.isNegative ||
+      !snapshot.isPlaying) {
+    throw StateError('Invalid native queue position');
+  }
+  var result = snapshot.position;
+  for (var i = 0; i <= snapshot.index; i++) {
+    if (durations[i] <= Duration.zero) {
+      throw StateError('Missing measured queue duration');
+    }
+    if (i < snapshot.index) result += durations[i];
+  }
+  if (snapshot.position > durations[snapshot.index]) {
+    throw StateError('Native position exceeds its measured item duration');
+  }
+  return result;
+}
+
+({Duration start, Duration end}) validateIosSelectedPlayback(
+    IosCiPositionSample first, IosCiPositionSample second, int index) {
+  if (first.event != 'arm' ||
+      second.event != 'snapshot' ||
+      first.index != index ||
+      second.index != index ||
+      first.position.isNegative ||
+      first.sequence < 0 ||
+      first.beforeTicks < 0 ||
+      first.timeControlStatus != 2 ||
+      second.timeControlStatus != 2 ||
+      !first.rate.isFinite ||
+      !second.rate.isFinite ||
+      first.rate <= 0 ||
+      second.rate <= 0 ||
+      first.rate > 3 ||
+      second.rate > 3 ||
+      first.timebaseNumer <= 0 ||
+      first.timebaseDenom <= 0 ||
+      second.timebaseNumer != first.timebaseNumer ||
+      second.timebaseDenom != first.timebaseDenom ||
+      first.afterTicks < first.beforeTicks ||
+      second.beforeTicks < first.afterTicks ||
+      second.afterTicks < second.beforeTicks ||
+      second.sequence <= first.sequence ||
+      second.position <= first.position + const Duration(milliseconds: 600)) {
+    throw StateError(
+        'Native iOS playback did not advance in the selected item');
+  }
+  return (start: first.position, end: second.position);
+}
+
+Future<({Duration start, Duration end})> _proveCurrentQueuePlayback(
+    TtsAudioHandler handler, int generation, int index) async {
+  if (!handler.isCurrentQueueGeneration(generation) ||
+      handler.currentIndex != index ||
+      !handler.isPlaying) {
+    throw StateError('Playback item is not current');
+  }
+  if (Platform.isIOS) {
+    const configured = String.fromEnvironment('JRI_IOS_BACKGROUND_TOKEN');
+    final token = configured.isEmpty
+        ? 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+        : '${configured.startsWith('a') ? 'b' : 'a'}${configured.substring(1)}';
+    final first = await handler.armIosCiPositionRecorder(token);
+    try {
+      await Future<void>.delayed(const Duration(milliseconds: 1400));
+      final second = await handler.readIosCiPosition(token);
+      final interval = validateIosSelectedPlayback(first, second, index);
+      if (!handler.isCurrentQueueGeneration(generation) ||
+          handler.currentIndex != index) {
+        throw StateError('Playback queue changed during native proof');
+      }
+      return interval;
+    } finally {
+      await handler.disarmIosCiPositionRecorder(token);
+    }
+  }
+  final first =
+      await _freshPlayingSnapshot(handler, generation, expectedIndex: index);
+  await Future<void>.delayed(const Duration(milliseconds: 1400));
+  final second =
+      await _freshPlayingSnapshot(handler, generation, expectedIndex: index);
+  if (second.position <= first.position + const Duration(milliseconds: 600) ||
+      handler.currentIndex != index ||
+      !handler.isCurrentQueueGeneration(generation)) {
+    throw StateError('Native playback did not advance in the selected item');
+  }
+  return (start: first.position, end: second.position);
 }
 
 Future<void> _dismissSystemSettling(WidgetTester tester) async {
@@ -195,14 +569,10 @@ String _editorText(WidgetTester tester) {
 }
 
 _PlayerProgress _playerProgress(WidgetTester tester) {
-  final text =
-      tester.widget<Text>(find.byKey(const Key('player.progress'))).data ?? '';
-  final match = RegExp(r'Word (\d+) of (\d+)').firstMatch(text);
-  if (match == null) return const _PlayerProgress(0, 0);
-  return _PlayerProgress(
-    int.parse(match.group(1)!),
-    int.parse(match.group(2)!),
-  );
+  final seekbar = find.byKey(const Key('player.seekbar'));
+  if (seekbar.evaluate().isEmpty) return const _PlayerProgress(0, 0);
+  final slider = tester.widget<Slider>(seekbar);
+  return _PlayerProgress(slider.value.round() + 1, slider.max.round() + 1);
 }
 
 class _PlayerProgress {
@@ -363,7 +733,7 @@ Map<String, Object?> validateIosNativeProof({
       ((foregroundDelayNs * BigInt.from(3) + BigInt.from(999)) ~/
               BigInt.from(1000))
           .toInt();
-  if (elapsedBackgroundNs <= BigInt.from(2000000000) ||
+  if (elapsedBackgroundNs < BigInt.from(8000000000) ||
       foreground.position.inMicroseconds - background.position.inMicroseconds <=
           2000000 + foregroundAllowanceUs) {
     throw StateError('Native background progress was not proven');
@@ -457,6 +827,7 @@ Future<IosCiPositionSample> prepareIosPlaybackForRecording({
   required Future<IosCiPositionSample> Function() armProbe,
   required Future<IosCiPositionSample> Function() readProbe,
   required Future<void> Function() disarmProbe,
+  int expectedIndex = 0,
   Duration timeout = const Duration(seconds: 15),
   Future<void> Function(Duration)? delay,
 }) async {
@@ -498,7 +869,7 @@ Future<IosCiPositionSample> prepareIosPlaybackForRecording({
         final arm = await armProbe();
         try {
           if (arm.event != 'arm' ||
-              arm.index != 0 ||
+              arm.index != expectedIndex ||
               arm.position.isNegative ||
               arm.timebaseNumer <= 0 ||
               arm.timebaseDenom <= 0 ||
@@ -511,7 +882,7 @@ Future<IosCiPositionSample> prepareIosPlaybackForRecording({
           do {
             first = await bounded(readProbe());
             if (first.event != 'snapshot' ||
-                first.index != 0 ||
+                first.index != expectedIndex ||
                 first.position.isNegative ||
                 first.position > const Duration(seconds: 3) ||
                 first.sequence <= arm.sequence ||
@@ -531,7 +902,7 @@ Future<IosCiPositionSample> prepareIosPlaybackForRecording({
           final next = await bounded(readProbe());
           if (!playingFirstItem() ||
               next.event != 'snapshot' ||
-              next.index != 0 ||
+              next.index != expectedIndex ||
               next.afterTicks < next.beforeTicks ||
               !next.rate.isFinite ||
               next.timeControlStatus != 2 ||
@@ -558,10 +929,95 @@ Future<IosCiPositionSample> prepareIosPlaybackForRecording({
   }
 }
 
+class AndroidBackgroundObserver extends WidgetsBindingObserver {
+  final background = Completer<void>();
+  final foreground = Completer<void>();
+  var isBackground = false;
+  var revision = 0;
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused && !background.isCompleted) {
+      isBackground = true;
+      background.complete();
+    } else if (background.isCompleted && state != AppLifecycleState.paused) {
+      isBackground = false;
+      revision++;
+      if (!foreground.isCompleted) foreground.complete();
+    }
+  }
+}
+
+({Duration before, Duration after}) validateAndroidBackgroundProgress({
+  required NativePositionSnapshot start,
+  required NativePositionSnapshot end,
+  required List<Duration> startDurations,
+  required List<Duration> endDurations,
+  required Duration elapsed,
+}) {
+  if (elapsed < const Duration(seconds: 8) || end.index < start.index) {
+    throw StateError('Insufficient native background interval');
+  }
+  for (var i = 0; i <= start.index; i++) {
+    if (i >= startDurations.length ||
+        i >= endDurations.length ||
+        startDurations[i] != endDurations[i]) {
+      throw StateError('Measured queue durations changed during backgrounding');
+    }
+  }
+  final before = nativeQueuePosition(start, startDurations);
+  final after = nativeQueuePosition(end, endDurations);
+  if (after < before + const Duration(seconds: 2)) {
+    throw StateError(
+        'Native background playback advanced less than two seconds');
+  }
+  return (before: before, after: after);
+}
+
+Future<IosCiPositionSample> armSelectedIosRecorder({
+  required TtsAudioHandler handler,
+  required int generation,
+  required int index,
+  required Future<IosCiPositionSample> Function() arm,
+  required Future<void> Function() disarm,
+}) async {
+  bool current() =>
+      handler.isCurrentQueueGeneration(generation) &&
+      handler.currentIndex == index &&
+      handler.isPlaying;
+  if (!current()) {
+    throw StateError('Selected iOS queue item is no longer current');
+  }
+  var changed = false;
+  final indices = handler.currentIndexStream().listen((value) {
+    if (value != index) changed = true;
+  }, onError: (Object _, StackTrace __) {
+    changed = true;
+  });
+  final playing = handler.playingStream().listen((value) {
+    if (!value) changed = true;
+  }, onError: (Object _, StackTrace __) {
+    changed = true;
+  });
+  try {
+    final sample = await arm();
+    if (changed || !current() || sample.index != index) {
+      await disarm();
+      throw StateError('Selected iOS queue item changed during recorder arm');
+    }
+    return sample;
+  } finally {
+    await indices.cancel();
+    await playing.cancel();
+  }
+}
+
 Future<void> _validateBackgroundPlaybackAndControls(
   WidgetTester tester,
-  IntegrationTestWidgetsFlutterBinding binding,
-) async {
+  IntegrationTestWidgetsFlutterBinding binding, {
+  required int selectedIndex,
+  required int generation,
+}) async {
   final container = ProviderScope.containerOf(
     tester.element(find.byType(PlayerScreen)),
   );
@@ -575,6 +1031,11 @@ Future<void> _validateBackgroundPlaybackAndControls(
   );
 
   const iosHandshakeToken = String.fromEnvironment('JRI_IOS_BACKGROUND_TOKEN');
+  const shellValidatedBackgroundPlayback = bool.fromEnvironment(
+    'JRI_SHELL_VALIDATED_BACKGROUND_PLAYBACK',
+    defaultValue: false,
+  );
+  if (shellValidatedBackgroundPlayback) expect(Platform.isAndroid, isTrue);
   IosCiPositionSample? preparedPosition;
   if (iosHandshakeToken.isNotEmpty) {
     expect(Platform.isIOS, isTrue);
@@ -584,26 +1045,32 @@ Future<void> _validateBackgroundPlaybackAndControls(
     preparedPosition =
         await tester.runAsync(() => prepareIosPlaybackForRecording(
               pause: audioHandler.pause,
-              seekFirst: (cancelled) => audioHandler
-                  .seekIosCiFirstItem(probeToken, isCancelled: cancelled),
-              cancelSeek: () => audioHandler.cancelIosCiFirstItem(probeToken),
+              seekFirst: (cancelled) => audioHandler.seekIosCiItem(
+                  probeToken, selectedIndex,
+                  generation: generation, isCancelled: cancelled),
+              cancelSeek: () => audioHandler.cancelIosCiItem(probeToken),
               play: audioHandler.play,
               playingFirstItem: () =>
                   audioHandler.isSourceReady &&
                   audioHandler.isPlaying &&
-                  audioHandler.currentIndex == 0 &&
+                  audioHandler.isCurrentQueueGeneration(generation) &&
+                  audioHandler.currentIndex == selectedIndex &&
                   audioHandler.playbackState.value.processingState ==
                       AudioProcessingState.ready,
               armProbe: () => audioHandler.armIosCiPositionRecorder(probeToken),
               readProbe: () => audioHandler.readIosCiPosition(probeToken),
               disarmProbe: () =>
                   audioHandler.disarmIosCiPositionRecorder(probeToken),
+              expectedIndex: selectedIndex,
             ));
     if (preparedPosition == null) {
       throw StateError('Native iOS rewind preparation did not complete');
     }
   }
 
+  final androidObserver =
+      shellValidatedBackgroundPlayback ? AndroidBackgroundObserver() : null;
+  if (androidObserver != null) binding.addObserver(androidObserver);
   final start = audioHandler.position;
   debugPrint(
     'JRI_BACKGROUND_VALIDATION_READY positionMs=${start.inMilliseconds}',
@@ -620,13 +1087,22 @@ Future<void> _validateBackgroundPlaybackAndControls(
     if (iosHandshakeToken.isNotEmpty) {
       expect(Platform.isIOS, isTrue);
       expect(iosHandshakeToken, matches(RegExp(r'^[a-f0-9]{32}$')));
-      nativeArm = await tester.runAsync(
-          () => audioHandler.armIosCiPositionRecorder(iosHandshakeToken));
+      nativeArm = await tester.runAsync(() => armSelectedIosRecorder(
+            handler: audioHandler,
+            generation: generation,
+            index: selectedIndex,
+            arm: () => audioHandler.armIosCiPositionRecorder(iosHandshakeToken),
+            disarm: () =>
+                audioHandler.disarmIosCiPositionRecorder(iosHandshakeToken),
+          ));
       if (nativeArm == null) {
         throw StateError('Native iOS recorder did not arm');
       }
       recorderArmed = true;
-      if (nativeArm.index != 0 ||
+      if (!audioHandler.isCurrentQueueGeneration(generation) ||
+          audioHandler.currentIndex != selectedIndex ||
+          !audioHandler.isPlaying ||
+          nativeArm.index != selectedIndex ||
           nativeArm.position < preparedPosition!.position ||
           nativeArm.position > const Duration(seconds: 5) ||
           nativeArm.beforeTicks < preparedPosition.afterTicks ||
@@ -663,6 +1139,11 @@ Future<void> _validateBackgroundPlaybackAndControls(
       );
       binding.addObserver(observer);
       try {
+        if (!audioHandler.isCurrentQueueGeneration(generation) ||
+            audioHandler.currentIndex != selectedIndex ||
+            !audioHandler.isPlaying) {
+          throw StateError('Selected iOS queue item changed before handshake');
+        }
         await ready.writeAsString(iosHandshakeToken, flush: true);
         await tester.runAsync(() => acknowledgeIosBackgroundRequest(
               () async =>
@@ -719,6 +1200,47 @@ Future<void> _validateBackgroundPlaybackAndControls(
       } finally {
         binding.removeObserver(observer);
       }
+    } else if (androidObserver != null) {
+      await tester.runAsync(() async {
+        await androidObserver.background.future
+            .timeout(const Duration(seconds: 40));
+        final revision = androidObserver.revision;
+        final positionRevision = audioHandler.queuePositionRevisionForCi;
+        void requireBackground() {
+          if (!androidObserver.isBackground ||
+              androidObserver.revision != revision ||
+              !audioHandler.isCurrentQueueGeneration(generation) ||
+              audioHandler.queuePositionRevisionForCi != positionRevision) {
+            throw StateError(
+                'Background lifecycle or playback identity changed');
+          }
+        }
+
+        requireBackground();
+        final first = await _freshPlayingSnapshot(audioHandler, generation);
+        requireBackground();
+        final firstDurations =
+            List<Duration>.of(container.read(wordChunkDurationsProvider));
+        final clock = Stopwatch()..start();
+        await Future<void>.delayed(const Duration(seconds: 8));
+        requireBackground();
+        final second = await _freshPlayingSnapshot(audioHandler, generation);
+        requireBackground();
+        final progress = validateAndroidBackgroundProgress(
+          start: first,
+          end: second,
+          startDurations: firstDurations,
+          endDurations:
+              List<Duration>.of(container.read(wordChunkDurationsProvider)),
+          elapsed: clock.elapsed,
+        );
+        debugPrint('JRI_ANDROID_BACKGROUND_PROOF_VALIDATED '
+            'generation=$generation fromIndex=${first.index} '
+            'fromUs=${progress.before.inMicroseconds} toIndex=${second.index} '
+            'toUs=${progress.after.inMicroseconds} elapsedUs=${clock.elapsedMicroseconds}');
+        await androidObserver.foreground.future
+            .timeout(const Duration(seconds: 40));
+      });
     } else {
       const backgroundHoldSeconds = int.fromEnvironment(
         'JRI_BACKGROUND_MEDIA_HOLD_SECONDS',
@@ -733,10 +1255,6 @@ Future<void> _validateBackgroundPlaybackAndControls(
     const externalBackgroundControls = bool.fromEnvironment(
       'JRI_BACKGROUND_MEDIA_EXTERNAL_CONTROLS',
       defaultValue: true,
-    );
-    const shellValidatedBackgroundPlayback = bool.fromEnvironment(
-      'JRI_SHELL_VALIDATED_BACKGROUND_PLAYBACK',
-      defaultValue: false,
     );
     if (iosHandshakeToken.isNotEmpty) {
       expect(externalBackgroundControls, isFalse);
@@ -754,18 +1272,7 @@ Future<void> _validateBackgroundPlaybackAndControls(
     }
 
     expect(audioHandler.isPlaying, isTrue);
-    if (shellValidatedBackgroundPlayback) {
-      // Android CI proves background playback via dumpsys media_session while the
-      // app is backgrounded. Do not require Dart's foreground isolate to observe
-      // +2s of position progress before continuing with Dart-side pause/play
-      // validation, because some emulators stall the test isolate while HOME is
-      // active even though the platform media session remains playing.
-      expect(afterBackground, greaterThanOrEqualTo(start));
-      debugPrint(
-        'JRI_BACKGROUND_PLAYBACK_CONTINUED source=dart-shell-validated '
-        'fromMs=${start.inMilliseconds} toMs=${afterBackground.inMilliseconds}',
-      );
-    } else {
+    if (!shellValidatedBackgroundPlayback) {
       expect(
         afterBackground,
         greaterThan(start + const Duration(seconds: 2)),
@@ -877,6 +1384,7 @@ Future<void> _validateBackgroundPlaybackAndControls(
         ? 'JRI_IOS_DIRECT_PLAY_VALIDATED pausedMs=${paused.inMilliseconds} resumedMs=${resumed.inMilliseconds}'
         : 'JRI_BACKGROUND_REMOTE_PLAY_VALIDATED pausedMs=${paused.inMilliseconds} resumedMs=${resumed.inMilliseconds}');
   } finally {
+    if (androidObserver != null) binding.removeObserver(androidObserver);
     if (recorderArmed) {
       await tester.runAsync(() => audioHandler
           .disarmIosCiPositionRecorder(iosHandshakeToken)
@@ -915,16 +1423,123 @@ Future<void> _pumpUntil(
   fail('Timed out waiting for emulator UI condition');
 }
 
-void _validateWav(Uint8List bytes) {
-  expect(String.fromCharCodes(bytes.sublist(0, 4)), 'RIFF');
-  expect(String.fromCharCodes(bytes.sublist(8, 12)), 'WAVE');
+class LongPlaybackWav {
+  const LongPlaybackWav(
+      this.bytes, this.sampleRate, this.dataOffset, this.frameCount);
+
+  final Uint8List bytes;
+  final int sampleRate;
+  final int dataOffset;
+  final int frameCount;
+
+  void expectPlayedAudio(Duration from, Duration to) {
+    if (from.isNegative || to <= from) {
+      throw const FormatException('Invalid native playback interval');
+    }
+    final first = from.inMicroseconds * sampleRate ~/ 1000000;
+    final end = to.inMicroseconds * sampleRate ~/ 1000000;
+    if (first < 0 || end > frameCount || first >= end) {
+      throw const FormatException('Native playback interval is outside WAV');
+    }
+    final pcm = ByteData.sublistView(bytes);
+    final windowFrames = sampleRate ~/ 5;
+    var peak = 0;
+    var voicedWindows = 0;
+    for (var start = first; start < end; start += windowFrames) {
+      var windowPeak = 0;
+      final windowEnd = (start + windowFrames).clamp(0, end);
+      for (var i = start; i < windowEnd; i++) {
+        final sample = pcm.getInt16(dataOffset + i * 2, Endian.little).abs();
+        if (sample > windowPeak) windowPeak = sample;
+      }
+      if (windowPeak > peak) peak = windowPeak;
+      if (windowPeak >= 500) voicedWindows++;
+    }
+    if (peak < 1000 || voicedWindows < 3) {
+      throw const FormatException('Native playback interval lacks voiced PCM');
+    }
+  }
+}
+
+LongPlaybackWav validateLongPlaybackWav(Uint8List input) {
+  final bytes = Uint8List.fromList(input).asUnmodifiableView();
+  Never invalid(String message) => throw FormatException(message);
+  if (bytes.length <= 100000 || bytes.length < 12) {
+    invalid('Playback WAV must exceed 100000 bytes');
+  }
   final data = ByteData.sublistView(bytes);
-  final channels = data.getUint16(22, Endian.little);
-  final sampleRate = data.getUint32(24, Endian.little);
-  final bitsPerSample = data.getUint16(34, Endian.little);
-  final dataLength = data.getUint32(40, Endian.little);
-  expect(channels, 1);
-  expect(sampleRate, greaterThanOrEqualTo(8000));
-  expect(bitsPerSample, 16);
-  expect(dataLength, greaterThan(sampleRate));
+  String id(int offset) =>
+      String.fromCharCodes(bytes.sublist(offset, offset + 4));
+  if (id(0) != 'RIFF' ||
+      id(8) != 'WAVE' ||
+      data.getUint32(4, Endian.little) + 8 != bytes.length) {
+    invalid('Invalid or incomplete RIFF/WAVE');
+  }
+  int? formatStart;
+  int? formatLength;
+  int? audioStart;
+  int? audioLength;
+  var offset = 12;
+  while (offset < bytes.length) {
+    if (bytes.length - offset < 8) invalid('Truncated WAV chunk header');
+    final name = id(offset);
+    final size = data.getUint32(offset + 4, Endian.little);
+    final start = offset + 8;
+    final next = start + size + (size & 1);
+    if (next > bytes.length) invalid('Truncated WAV chunk or padding');
+    if (name == 'fmt ') {
+      if (formatStart != null) invalid('Duplicate WAV format');
+      formatStart = start;
+      formatLength = size;
+    } else if (name == 'data') {
+      if (audioStart != null) invalid('Duplicate WAV audio');
+      audioStart = start;
+      audioLength = size;
+    }
+    offset = next;
+  }
+  if (formatStart == null ||
+      formatLength! < 16 ||
+      audioStart == null ||
+      audioLength == null) {
+    invalid('Missing WAV format or audio');
+  }
+  final format = data.getUint16(formatStart, Endian.little);
+  final channels = data.getUint16(formatStart + 2, Endian.little);
+  final rate = data.getUint32(formatStart + 4, Endian.little);
+  final byteRate = data.getUint32(formatStart + 8, Endian.little);
+  final align = data.getUint16(formatStart + 12, Endian.little);
+  final bits = data.getUint16(formatStart + 14, Endian.little);
+  if (format != 1 ||
+      channels != 1 ||
+      rate < 8000 ||
+      bits != 16 ||
+      align != 2 ||
+      byteRate != rate * align ||
+      audioLength % align != 0) {
+    invalid('Unsupported or malformed playback PCM');
+  }
+  final frames = audioLength ~/ align;
+  if (frames < rate) invalid('Playback WAV is shorter than one second');
+  var peak = 0;
+  var voicedWindows = 0;
+  final windowFrames = rate ~/ 5;
+  for (var start = 0; start < frames; start += windowFrames) {
+    var windowPeak = 0;
+    final end = (start + windowFrames).clamp(0, frames);
+    for (var i = start; i < end; i++) {
+      final sample = data.getInt16(audioStart + i * align, Endian.little).abs();
+      if (sample > windowPeak) windowPeak = sample;
+    }
+    if (windowPeak > peak) peak = windowPeak;
+    if (windowPeak >= 500) voicedWindows++;
+  }
+  if (peak < 1000 || voicedWindows < 3) {
+    invalid('Playback WAV lacks voiced audio');
+  }
+  return LongPlaybackWav(bytes, rate, audioStart, frames);
+}
+
+void _validateWav(Uint8List bytes) {
+  validateLongPlaybackWav(bytes);
 }
