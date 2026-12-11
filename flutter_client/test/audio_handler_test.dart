@@ -772,6 +772,28 @@ void main() {
     await tester.pump();
   });
 
+  testWidgets('a pause with an unavailable read catches up within 50 ms',
+      (tester) async {
+    final player = _FakeAudioPlayerController()..playingValue = true;
+    final handler =
+        TtsAudioHandler(player: player, monotonicNow: () => Duration.zero);
+    final values = <SourcePositionSnapshot?>[];
+    final subscription = handler.sourcePositionSnapshots().listen(values.add);
+    await tester.pump(const Duration(milliseconds: 30));
+    expect(values, isEmpty);
+    // The read at the moment of the pause is unavailable; the paused position
+    // becomes readable right after. The highlight must not wait a second.
+    await handler.pause();
+    await tester.pump(const Duration(milliseconds: 1));
+    expect(values, isEmpty);
+    player.snapshotValue =
+        (position: const Duration(milliseconds: 300), index: 0);
+    await tester.pump(const Duration(milliseconds: 60));
+    expect(values.last, player.snapshotValue);
+    unawaited(subscription.cancel());
+    await tester.pump();
+  });
+
   testWidgets('cancelling an unavailable paused stream stops retries',
       (tester) async {
     final player = _FakeAudioPlayerController();

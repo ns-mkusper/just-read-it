@@ -153,7 +153,8 @@ abstract class NativePositionSnapshotProvider {
 /// reaches each registered onset, so a word change does not wait for a poll.
 abstract class NativeOnsetProvider {
   Stream<AndroidOnsetEvent> get nativeOnsets;
-  Future<bool> setOnsetMarkers(int index, List<Duration> onsets, int generation);
+  Future<bool> setOnsetMarkers(
+      int index, List<Duration> onsets, int generation);
   Future<void> clearOnsetMarkers(int generation);
 }
 
@@ -772,6 +773,14 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
     var frameRefreshPending = false;
     var slotBlocked = false;
     var epoch = 0;
+    // After a pause, native reads that were stuck during the stop can leave the
+    // highlight behind the frozen position. The paused position is exact, so
+    // catch up quickly a bounded number of times instead of waiting a second.
+    // Only a playing-to-paused transition qualifies; a stream that starts
+    // while paused keeps the one-second ceiling.
+    const quickPausedRetryLimit = 20;
+    var quickPausedRetries = 0;
+    var wasPlaying = false;
     late Future<void> Function() sample;
 
     void emit(SourcePositionSnapshot? snapshot, _SourceTraceAttempt? trace,
@@ -815,7 +824,9 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
           ? (afterLateActiveSample || frameTicks != null
               ? const Duration(milliseconds: 25)
               : const Duration(milliseconds: 250))
-          : const Duration(seconds: 1);
+          : (quickPausedRetries-- > 0
+              ? const Duration(milliseconds: 50)
+              : const Duration(seconds: 1));
       retryTimer = Timer(interval, () {
         retryTimer = null;
         unawaited(sample());
@@ -962,6 +973,12 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
           epoch++;
           onsetFloor = null;
           frameRefreshPending = false;
+          if (_player.playing) {
+            wasPlaying = true;
+          } else if (wasPlaying) {
+            wasPlaying = false;
+            quickPausedRetries = quickPausedRetryLimit;
+          }
           if (!cancelled) {
             nativePlaying = null;
             unavailable = true;
@@ -1018,7 +1035,8 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
           _invalidateNativeSnapshot();
         });
         if (provider is NativeOnsetProvider) {
-          onsets = (provider as NativeOnsetProvider).nativeOnsets.listen((event) {
+          onsets =
+              (provider as NativeOnsetProvider).nativeOnsets.listen((event) {
             // Delivery latency on the device wall clock, native handler to here.
             final received = DateTime.now();
             if (cancelled ||
@@ -1368,8 +1386,7 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
             identical(_activePlaylist, playlist) &&
             _player.processingState == ProcessingState.completed &&
             _player.currentIndex != null) {
-          await _seekPlayer(Duration.zero,
-              index: playlist.children.length - 1);
+          await _seekPlayer(Duration.zero, index: playlist.children.length - 1);
           if (!await _synchronizePlaybackSpeed(generation)) return;
           if (_playbackDesired &&
               generation == _sourceGeneration &&
