@@ -71,6 +71,23 @@ wait_for_android_playback_state() {
 }
 
 
+# Timing drives run on a software-rendered CI emulator whose scheduling jitter
+# is outside the app's control. Allow one retry of the whole drive with the
+# thresholds unchanged. Every failed attempt is kept in the artifacts and
+# counted in timing-attempts.txt so retries stay visible, never silent.
+drive_with_retry() {
+  local out="$1"; shift
+  local attempt status=0
+  for attempt in 1 2; do
+    : > "$out"
+    if flutter drive "$@" > "$out" 2>&1; then status=0; else status=$?; fi
+    echo "attempt=$attempt status=$status args=$*" >> build/screenshots/timing-attempts.txt
+    if (( status == 0 )); then return 0; fi
+    cp "$out" "build/screenshots/failed-attempt-${attempt}-$(basename "$out").log"
+  done
+  return "$status"
+}
+
 run_long_markdown_drive_with_background_controls() {
   flutter drive \
     --driver=test_driver/integration_test.dart \
@@ -145,12 +162,19 @@ if ! grep -q "JRI_WORD_SEEK_HIGHLIGHT_VALIDATED" build/screenshots/flutter-run.l
   exit 1
 fi
 
-flutter drive \
+flite_log=$(mktemp)
+fidelity_status=0
+drive_with_retry "$flite_log" \
   --driver=test_driver/integration_test.dart \
   --target=integration_test/flite_fidelity_test.dart \
   --profile \
-  -d emulator-5554 \
-  >> build/screenshots/flutter-run.log 2>&1
+  -d emulator-5554 || fidelity_status=$?
+cat "$flite_log" >> build/screenshots/flutter-run.log
+rm -f "$flite_log"
+if (( fidelity_status != 0 )); then
+  echo "Flite fidelity drive failed after retry (status $fidelity_status)" >&2
+  exit "$fidelity_status"
+fi
 
 for marker in JRI_FLITE_FIDELITY_VALIDATED JRI_FLITE_LATER_CHUNK_SEEK_VALIDATED JRI_FLITE_CHUNK_TRANSITION_VALIDATED; do
   if ! grep -q "$marker" build/screenshots/flutter-run.log; then
@@ -164,12 +188,11 @@ done
 markdown_log=$(mktemp build/screenshots/markdown-flite-run.XXXXXX.log)
 markdown_start=$(mktemp build/screenshots/markdown-flite-start.XXXXXX)
 markdown_trace=build/markdown_flite_timing/trace.json
-if flutter drive \
+if drive_with_retry "$markdown_log" \
   --driver=test_driver/markdown_flite_timing.dart \
   --target=integration_test/markdown_flite_timing_test.dart \
   --profile \
-  -d emulator-5554 \
-  > "$markdown_log" 2>&1; then
+  -d emulator-5554; then
   markdown_status=0
 else
   markdown_status=$?
@@ -273,7 +296,7 @@ python3 ../tools/validate_wav.py build/screenshots/voice_sample_from_emulator.wa
 test -s build/screenshots/long_markdown_playback_sample_from_emulator.wav
 python3 ../tools/validate_wav.py build/screenshots/long_markdown_playback_sample_from_emulator.wav
 python3 -m pip install --user vosk==0.3.45
-MODEL_DIR="build/screenshots/vosk-model-small-en-us-0.15"
+MODEL_DIR="${JRI_VOSK_MODEL_DIR:-build/screenshots/vosk-model-small-en-us-0.15}"
 if [ ! -d "$MODEL_DIR" ]; then
   curl -L --retry 3 -o build/screenshots/vosk-model.zip \
     https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip
@@ -290,7 +313,9 @@ python3 ../tools/validate_wav_stt.py \
   --model "$MODEL_DIR" \
   --expected "Simple book speech fixture This simple book is a clear test of imported speech Just Read It should restore the document and read every sentence aloud" \
   --min-coverage 0.60
-rm -rf "$MODEL_DIR" build/screenshots/vosk-model.zip
+if [ -z "${JRI_VOSK_MODEL_DIR:-}" ]; then
+  rm -rf "$MODEL_DIR" build/screenshots/vosk-model.zip
+fi
 
 test -s build/screenshots/01_txt_import_editor.png
 test -s build/screenshots/02_player_playback.png

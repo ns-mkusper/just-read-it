@@ -8,6 +8,10 @@ on:
       - 'docs/**'
   pull_request:
 
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   SLINT_NO_QT: "1"
@@ -186,7 +190,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.android == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: flutter_client
@@ -300,15 +304,47 @@ jobs:
           PY
       - name: Install Rust Android target
         run: rustup target add x86_64-linux-android
+      - name: Cache cargo-ndk and Rust build output
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-ndk
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust_core/target
+          key: android-rust-${{ runner.os }}-${{ hashFiles('rust_core/Cargo.lock', 'rust_core/Cargo.toml') }}
+          restore-keys: android-rust-${{ runner.os }}-
       - name: Install cargo-ndk
-        run: cargo install cargo-ndk --locked
+        run: command -v cargo-ndk >/dev/null || cargo install cargo-ndk --locked
       - name: Build Android Rust bridge library
         run: |
           cd ../rust_core
           cargo ndk -t x86_64 \
             -o ../flutter_client/android/app/src/main/jniLibs \
             build --no-default-features --features bridge,flite
+      - name: Warm Gradle dependencies (retry on Maven rate limits)
+        run: |
+          for attempt in 1 2 3 4; do
+            if flutter build apk --debug --target-platform android-x64; then exit 0; fi
+            echo "Gradle build attempt $attempt failed; backing off"
+            sleep $((attempt * 45))
+          done
+          exit 1
+      - name: Restore Vosk speech model
+        id: vosk
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/vosk-model-small-en-us-0.15
+          key: vosk-model-small-en-us-0.15
+      - name: Download Vosk speech model
+        if: steps.vosk.outputs.cache-hit != 'true'
+        run: |
+          curl -fL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/vosk.zip" \
+            https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip
+          unzip -q "$RUNNER_TEMP/vosk.zip" -d "$RUNNER_TEMP"
       - name: Run full emulator UI flow
+        env:
+          JRI_VOSK_MODEL_DIR: ${{ runner.temp }}/vosk-model-small-en-us-0.15
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 29
@@ -334,4 +370,5 @@ jobs:
             flutter_client/build/screenshots/*.xml
             flutter_client/build/screenshots/*.txt
             flutter_client/build/screenshots/*.wav
+            flutter_client/build/screenshots/*.json
           if-no-files-found: error
