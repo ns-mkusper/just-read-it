@@ -137,6 +137,7 @@ typedef _SnapshotResult = ({
   int generation,
   int request,
   Object lane,
+  bool pausedAtStart,
 });
 
 Duration Function() _monotonicClock() {
@@ -334,6 +335,11 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
   // Ten milliseconds leaves part of the -30/+50 ms acoustic window for the
   // 25 ms sampling cadence and rendering; this is not an audio delay estimate.
   static const snapshotFreshnessBudget = Duration(milliseconds: 10);
+
+  /// A paused position cannot go stale: pause, seek, speed and play changes
+  /// all bump the snapshot revision, which rejects the read. Only a slow
+  /// platform call needs a bound, so it is generous compared to playback.
+  static const pausedSnapshotBudget = Duration(seconds: 1);
   static const _maxOutstandingSnapshots = 2;
   int _outstandingSnapshots = 0;
   bool _outstandingDiagnosticSnapshot = false;
@@ -534,7 +540,11 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
       _SourceTraceAttempt? trace}) {
     String? reason;
     final elapsed = _monotonicNow() - result.started;
-    if (elapsed.isNegative || elapsed > snapshotFreshnessBudget) {
+    final pausedThroughout =
+        result.pausedAtStart && !result.snapshot.isPlaying && !_player.playing;
+    final budget =
+        pausedThroughout ? pausedSnapshotBudget : snapshotFreshnessBudget;
+    if (elapsed.isNegative || elapsed > budget) {
       reason = 'expired';
       final prefix = '${_snapshotLaneName(result.lane)}.expired';
       _countSnapshotDiagnostic('$prefix.$stage');
@@ -650,6 +660,7 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
     final request = ++_snapshotRequest;
     _latestSnapshotRequestByLane[lane] = request;
     final started = _monotonicNow();
+    final pausedAtStart = !_player.playing;
     if (trace != null) {
       trace.request = request;
       trace.generation = generation;
@@ -693,8 +704,9 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
       releaseSlot();
     }));
     try {
-      final snapshot =
-          await pending.timeout(snapshotFreshnessBudget, onTimeout: () {
+      final snapshot = await pending.timeout(
+          pausedAtStart ? pausedSnapshotBudget : snapshotFreshnessBudget,
+          onTimeout: () {
         timedOut = true;
         onLate?.call();
         onFailure?.call('timeout');
@@ -713,6 +725,7 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
         generation: generation,
         request: request,
         lane: lane,
+        pausedAtStart: pausedAtStart,
       );
       return _isCurrentSnapshot(result,
               stage: 'read', onLate: onLate, onFailure: onFailure, trace: trace)
