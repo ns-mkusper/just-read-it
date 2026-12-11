@@ -709,6 +709,14 @@ class AudioPlayer {
   /// Android word-onset deliveries registered with [androidSetOnsetMarkers].
   Stream<AndroidOnsetEvent> get androidOnsets => _nativeOnsets.stream;
 
+  /// Marker positions are whole milliseconds. Round up so the marker cannot
+  /// fire before the word's true start: ExoPlayer reports a floored position,
+  /// and a marker that fires at 257 ms for a 257.9 ms onset leaves the highlight
+  /// waiting for the next poll.
+  @visibleForTesting
+  static int androidOnsetMarkerMillis(Duration onset) =>
+      (onset.inMicroseconds + 999) ~/ 1000;
+
   /// Asks ExoPlayer to report when playback reaches each onset of item
   /// [index]. Replaces that item's markers. Returns false when no native
   /// player exists or [generation] is not the current marker generation.
@@ -719,7 +727,10 @@ class AudioPlayer {
       return await _nativePlayingChannel.invokeMethod<bool>('setOnsetMarkers', {
             'index': index,
             'generation': generation,
-            'onsetsMs': [for (final onset in onsets) onset.inMilliseconds],
+            'onsetsMs': [
+              for (final onset in onsets)
+                AudioPlayer.androidOnsetMarkerMillis(onset)
+            ],
           }) ??
           false;
     } on MissingPluginException {
