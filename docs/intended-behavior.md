@@ -79,7 +79,7 @@ claim that the behavior is already implemented. Linked issues track the work.
 - Parse Markdown into a document structure and map every spoken span to the
   displayed text. Preserve sentence and word highlights and tap-to-seek; the
   same acoustic timing target applies to Markdown.
-- Persist a setting named “Formatting” with “Read as formatted” as the default
+- Persist a setting named “Formatting”, shown as a one-tap switch, with “Read as formatted” as the default
   and “Read literally” for the existing behavior. Put it in the editor's
   hamburger menu, not under the text box. The one setting covers any pasted
   formatting the reader recognizes; Markdown is the only one today. In formatted mode, display

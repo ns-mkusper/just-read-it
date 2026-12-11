@@ -180,7 +180,7 @@ void main() {
   test('snapshot RTT uses a monotonic 10ms budget, without correction',
       () async {
     var now = Duration.zero;
-    final player = _FakeAudioPlayerController();
+    final player = _FakeAudioPlayerController()..playingValue = true;
     final handler = TtsAudioHandler(
       player: player,
       monotonicNow: () => now,
@@ -201,9 +201,35 @@ void main() {
     expect(await rejected, isNull);
   });
 
+  test('a paused snapshot stays valid past the playback budget', () async {
+    var now = Duration.zero;
+    final player = _FakeAudioPlayerController();
+    final handler = TtsAudioHandler(
+      player: player,
+      monotonicNow: () => now,
+    );
+    const value = (position: Duration(milliseconds: 123), index: 1);
+    final slow = Completer<SourcePositionSnapshot?>();
+    player.snapshotQueue.add(slow);
+    final accepted = handler.readSourcePositionSnapshot();
+    now += const Duration(milliseconds: 40);
+    slow.complete(value);
+    expect(await accepted, value,
+        reason: 'A paused position cannot go stale; only a slow call is late');
+
+    final tooSlow = Completer<SourcePositionSnapshot?>();
+    player.snapshotQueue.add(tooSlow);
+    final rejected = handler.readSourcePositionSnapshot();
+    now +=
+        TtsAudioHandler.pausedSnapshotBudget + const Duration(microseconds: 1);
+    tooSlow.complete(value);
+    expect(await rejected, isNull);
+  });
+
   test('snapshot is rechecked for freshness at delivery', () async {
     var reads = 0;
     final player = _FakeAudioPlayerController()
+      ..playingValue = true
       ..snapshotValue = (position: const Duration(milliseconds: 123), index: 0);
     final handler = TtsAudioHandler(
       player: player,
@@ -628,7 +654,7 @@ void main() {
     });
   }
 
-  testWidgets('expired paused sample keeps the one-second retry',
+  testWidgets('an over-budget paused sample keeps the one-second retry',
       (tester) async {
     final player = _FakeAudioPlayerController();
     player.snapshotValue = (position: Duration.zero, index: 0);
@@ -637,7 +663,8 @@ void main() {
     final handler = TtsAudioHandler(
       player: player,
       monotonicNow: () => expired && reads++ > 0
-          ? const Duration(microseconds: 10001)
+          ? TtsAudioHandler.pausedSnapshotBudget +
+              const Duration(microseconds: 1)
           : Duration.zero,
     )..enableSnapshotDiagnostics(true);
     final values = <SourcePositionSnapshot?>[];
@@ -772,6 +799,28 @@ void main() {
     await tester.pump();
   });
 
+  testWidgets('a pause with an unavailable read catches up within 50 ms',
+      (tester) async {
+    final player = _FakeAudioPlayerController()..playingValue = true;
+    final handler =
+        TtsAudioHandler(player: player, monotonicNow: () => Duration.zero);
+    final values = <SourcePositionSnapshot?>[];
+    final subscription = handler.sourcePositionSnapshots().listen(values.add);
+    await tester.pump(const Duration(milliseconds: 30));
+    expect(values, isEmpty);
+    // The read at the moment of the pause is unavailable; the paused position
+    // becomes readable right after. The highlight must not wait a second.
+    await handler.pause();
+    await tester.pump(const Duration(milliseconds: 1));
+    expect(values, isEmpty);
+    player.snapshotValue =
+        (position: const Duration(milliseconds: 300), index: 0);
+    await tester.pump(const Duration(milliseconds: 60));
+    expect(values.last, player.snapshotValue);
+    unawaited(subscription.cancel());
+    await tester.pump();
+  });
+
   testWidgets('cancelling an unavailable paused stream stops retries',
       (tester) async {
     final player = _FakeAudioPlayerController();
@@ -873,7 +922,7 @@ void main() {
     final values = <SourcePositionSnapshot?>[];
     final subscription = handler.sourcePositionSnapshots().listen(values.add);
     await tester.pump();
-    await tester.pump(TtsAudioHandler.snapshotFreshnessBudget);
+    await tester.pump(TtsAudioHandler.pausedSnapshotBudget);
     expect(values, isEmpty);
     slow.complete((position: const Duration(milliseconds: 100), index: 0));
     player.snapshotValue =
@@ -1098,7 +1147,7 @@ void main() {
     final pending = Completer<SourcePositionSnapshot?>();
     player.snapshotQueue.add(pending);
     final firstRead = handler.readSourcePositionSnapshot();
-    await tester.pump(TtsAudioHandler.snapshotFreshnessBudget);
+    await tester.pump(TtsAudioHandler.pausedSnapshotBudget);
     expect(await firstRead, isNull);
     expect(await handler.readSourcePositionSnapshot(), isNull);
     expect(await handler.readSourcePositionSnapshot(), isNull);

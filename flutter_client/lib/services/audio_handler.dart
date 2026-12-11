@@ -137,6 +137,7 @@ typedef _SnapshotResult = ({
   int generation,
   int request,
   Object lane,
+  bool pausedAtStart,
 });
 
 Duration Function() _monotonicClock() {
@@ -153,7 +154,8 @@ abstract class NativePositionSnapshotProvider {
 /// reaches each registered onset, so a word change does not wait for a poll.
 abstract class NativeOnsetProvider {
   Stream<AndroidOnsetEvent> get nativeOnsets;
-  Future<bool> setOnsetMarkers(int index, List<Duration> onsets, int generation);
+  Future<bool> setOnsetMarkers(
+      int index, List<Duration> onsets, int generation);
   Future<void> clearOnsetMarkers(int generation);
 }
 
@@ -333,6 +335,11 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
   // Ten milliseconds leaves part of the -30/+50 ms acoustic window for the
   // 25 ms sampling cadence and rendering; this is not an audio delay estimate.
   static const snapshotFreshnessBudget = Duration(milliseconds: 10);
+
+  /// A paused position cannot go stale: pause, seek, speed and play changes
+  /// all bump the snapshot revision, which rejects the read. Only a slow
+  /// platform call needs a bound, so it is generous compared to playback.
+  static const pausedSnapshotBudget = Duration(seconds: 1);
   static const _maxOutstandingSnapshots = 2;
   int _outstandingSnapshots = 0;
   bool _outstandingDiagnosticSnapshot = false;
@@ -533,7 +540,11 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
       _SourceTraceAttempt? trace}) {
     String? reason;
     final elapsed = _monotonicNow() - result.started;
-    if (elapsed.isNegative || elapsed > snapshotFreshnessBudget) {
+    final pausedThroughout =
+        result.pausedAtStart && !result.snapshot.isPlaying && !_player.playing;
+    final budget =
+        pausedThroughout ? pausedSnapshotBudget : snapshotFreshnessBudget;
+    if (elapsed.isNegative || elapsed > budget) {
       reason = 'expired';
       final prefix = '${_snapshotLaneName(result.lane)}.expired';
       _countSnapshotDiagnostic('$prefix.$stage');
@@ -649,6 +660,7 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
     final request = ++_snapshotRequest;
     _latestSnapshotRequestByLane[lane] = request;
     final started = _monotonicNow();
+    final pausedAtStart = !_player.playing;
     if (trace != null) {
       trace.request = request;
       trace.generation = generation;
@@ -692,8 +704,9 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
       releaseSlot();
     }));
     try {
-      final snapshot =
-          await pending.timeout(snapshotFreshnessBudget, onTimeout: () {
+      final snapshot = await pending.timeout(
+          pausedAtStart ? pausedSnapshotBudget : snapshotFreshnessBudget,
+          onTimeout: () {
         timedOut = true;
         onLate?.call();
         onFailure?.call('timeout');
@@ -712,6 +725,7 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
         generation: generation,
         request: request,
         lane: lane,
+        pausedAtStart: pausedAtStart,
       );
       return _isCurrentSnapshot(result,
               stage: 'read', onLate: onLate, onFailure: onFailure, trace: trace)
@@ -772,6 +786,14 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
     var frameRefreshPending = false;
     var slotBlocked = false;
     var epoch = 0;
+    // After a pause, native reads that were stuck during the stop can leave the
+    // highlight behind the frozen position. The paused position is exact, so
+    // catch up quickly a bounded number of times instead of waiting a second.
+    // Only a playing-to-paused transition qualifies; a stream that starts
+    // while paused keeps the one-second ceiling.
+    const quickPausedRetryLimit = 20;
+    var quickPausedRetries = 0;
+    var wasPlaying = false;
     late Future<void> Function() sample;
 
     void emit(SourcePositionSnapshot? snapshot, _SourceTraceAttempt? trace,
@@ -815,7 +837,9 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
           ? (afterLateActiveSample || frameTicks != null
               ? const Duration(milliseconds: 25)
               : const Duration(milliseconds: 250))
-          : const Duration(seconds: 1);
+          : (quickPausedRetries-- > 0
+              ? const Duration(milliseconds: 50)
+              : const Duration(seconds: 1));
       retryTimer = Timer(interval, () {
         retryTimer = null;
         unawaited(sample());
@@ -962,6 +986,12 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
           epoch++;
           onsetFloor = null;
           frameRefreshPending = false;
+          if (_player.playing) {
+            wasPlaying = true;
+          } else if (wasPlaying) {
+            wasPlaying = false;
+            quickPausedRetries = quickPausedRetryLimit;
+          }
           if (!cancelled) {
             nativePlaying = null;
             unavailable = true;
@@ -1018,7 +1048,8 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
           _invalidateNativeSnapshot();
         });
         if (provider is NativeOnsetProvider) {
-          onsets = (provider as NativeOnsetProvider).nativeOnsets.listen((event) {
+          onsets =
+              (provider as NativeOnsetProvider).nativeOnsets.listen((event) {
             // Delivery latency on the device wall clock, native handler to here.
             final received = DateTime.now();
             if (cancelled ||
@@ -1368,8 +1399,7 @@ class TtsAudioHandler extends BaseAudioHandler with SeekHandler {
             identical(_activePlaylist, playlist) &&
             _player.processingState == ProcessingState.completed &&
             _player.currentIndex != null) {
-          await _seekPlayer(Duration.zero,
-              index: playlist.children.length - 1);
+          await _seekPlayer(Duration.zero, index: playlist.children.length - 1);
           if (!await _synchronizePlaybackSpeed(generation)) return;
           if (_playbackDesired &&
               generation == _sourceGeneration &&

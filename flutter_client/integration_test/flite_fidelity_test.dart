@@ -624,6 +624,12 @@ void _expectTrackingResult(
   } catch (error, stack) {
     final write = log ?? debugPrintSynchronously;
     write('JRI_FLITE_TRACKING_FAILURE speed=$speed dropped=${trace.dropped}');
+    for (final line in '$error'.split('\n')) {
+      write('JRI_FLITE_TRACKING_ERROR $line');
+    }
+    for (final message in result.errors) {
+      write('JRI_FLITE_TRACKING_ANALYSIS_ERROR $message');
+    }
     for (final sample in result.samples) {
       write('JRI_FLITE_TRACKING_SAMPLE chunk=${sample.chunkIndex} '
           'range=${sample.range.start}:${sample.range.end} '
