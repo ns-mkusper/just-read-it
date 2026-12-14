@@ -93,12 +93,18 @@ void main() {
     // screenshot shows real mid-sentence playback.
     String shownText(String key) =>
         tester.widget<Text>(find.byKey(Key(key))).data ?? '';
+    var lastSeen = '';
     await _pumpUntil(tester, () {
       if (find.byKey(const Key('player.current_word')).evaluate().isEmpty) {
         return false;
       }
       final word = shownText('player.current_word');
-      return shownText('player.status') == 'Playing' &&
+      final seen = '${shownText('player.status')} | $word';
+      if (seen != lastSeen) {
+        lastSeen = seen;
+        debugPrint('JRI_SCREENSHOT_WAIT $seen');
+      }
+      return shownText('player.status').startsWith('Playing') &&
           word.isNotEmpty &&
           word != 'Reading: Simple';
     }, timeout: const Duration(seconds: 60));
