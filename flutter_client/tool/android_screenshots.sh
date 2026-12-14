@@ -75,11 +75,29 @@ wait_for_android_playback_state() {
 # is outside the app's control. Allow one retry of the whole drive with the
 # thresholds unchanged. Every failed attempt is kept in the artifacts and
 # counted in timing-attempts.txt so retries stay visible, never silent.
+# Cold-start ART work (JIT profile saving, GC) stalled the emulator's main
+# thread for 100+ ms right at playback start in CI. Wait for the device to go
+# quiet before each timing attempt; this removes a known cause of late markers
+# instead of widening any threshold.
+wait_for_quiet_device() {
+  local i load
+  for i in $(seq 1 45); do
+    load=$(adb -s emulator-5554 shell cat /proc/loadavg 2>/dev/null | cut -d' ' -f1)
+    if awk -v l="${load:-99}" 'BEGIN { exit !(l < 1.0) }'; then
+      echo "device quiet (load=$load) after $((i * 2))s" >> build/screenshots/timing-attempts.txt
+      return 0
+    fi
+    sleep 2
+  done
+  echo "device still busy (load=${load:-unknown}) after 90s" >> build/screenshots/timing-attempts.txt
+}
+
 drive_with_retry() {
   local out="$1"; shift
   local attempt status=0
   for attempt in 1 2; do
     : > "$out"
+    wait_for_quiet_device
     if flutter drive "$@" > "$out" 2>&1; then status=0; else status=$?; fi
     echo "attempt=$attempt status=$status args=$*" >> build/screenshots/timing-attempts.txt
     if (( status == 0 )); then return 0; fi
