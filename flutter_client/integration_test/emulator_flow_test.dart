@@ -12,8 +12,9 @@ import 'package:path_provider/path_provider.dart';
 void main() {
   final binding = IntegrationTestWidgetsFlutterBinding.ensureInitialized();
 
-  testWidgets('full emulator import persistence voice playback flow',
-      (tester) async {
+  testWidgets('full emulator import persistence voice playback flow', (
+    tester,
+  ) async {
     final tempDir = await getTemporaryDirectory();
     final txtFile = File('${tempDir.path}/copyright_free_notes.txt');
     final epubFile = File('${tempDir.path}/copyright_free_book.epub');
@@ -33,7 +34,10 @@ void main() {
     await binding.takeScreenshot('01_txt_import_editor');
 
     await _importPath(
-        tester, epubFile.path, contains('Simple book speech fixture'));
+      tester,
+      epubFile.path,
+      contains('Simple book speech fixture'),
+    );
 
     // Simulate an app restart in the same on-device process and verify the
     // document restored from device storage, not widget memory.
@@ -49,7 +53,9 @@ void main() {
       find.byKey(const Key('editor.text')),
     );
     expect(
-        restoredField.controller!.text, contains('Simple book speech fixture'));
+      restoredField.controller!.text,
+      contains('Simple book speech fixture'),
+    );
 
     // Keep the short emulator flow on the real app default embedded Flite
     // voice. The long-document guard below uses Android system TTS because the
@@ -61,8 +67,11 @@ void main() {
     );
 
     await tester.tap(find.byKey(const Key('player.launch')).hitTestable());
-    await _pumpUntilFound(tester, find.byKey(const Key('player.seekbar')),
-        timeout: const Duration(seconds: 60));
+    await _pumpUntilFound(
+      tester,
+      find.byKey(const Key('player.seekbar')),
+      timeout: const Duration(seconds: 60),
+    );
 
     expect(find.byKey(const Key('player.seekbar')), findsOneWidget);
     expect(find.byKey(const Key('player.highlight.rich_text')), findsOneWidget);
@@ -79,6 +88,20 @@ void main() {
     binding.reportData!['playbackWavBase64'] = base64Encode(wavBytes);
     binding.reportData!['validatedPlaybackSource'] = true;
 
+    // Capture a representative frame: the status must have left "Preparing"
+    // and the highlight must have moved past the first word, so the README
+    // screenshot shows real mid-sentence playback.
+    String shownText(String key) =>
+        tester.widget<Text>(find.byKey(Key(key))).data ?? '';
+    await _pumpUntil(tester, () {
+      if (find.byKey(const Key('player.current_word')).evaluate().isEmpty) {
+        return false;
+      }
+      final word = shownText('player.current_word');
+      return shownText('player.status') == 'Playing' &&
+          word.isNotEmpty &&
+          word != 'Reading: Simple';
+    }, timeout: const Duration(seconds: 60));
     await binding.takeScreenshot('02_player_playback');
 
     await tester.tap(find.byKey(const Key('player.stop')));
@@ -102,8 +125,10 @@ Future<void> _importPath(
   await tester.testTextInput.receiveAction(TextInputAction.done);
   await tester.pump(const Duration(milliseconds: 300));
   if (find.byKey(const Key('import.path')).evaluate().isNotEmpty) {
-    await tester.tap(find.byKey(const Key('import.confirm')),
-        warnIfMissed: false);
+    await tester.tap(
+      find.byKey(const Key('import.confirm')),
+      warnIfMissed: false,
+    );
   }
   await _pumpUntil(
     tester,
@@ -123,8 +148,11 @@ Future<void> _openImportDialog(WidgetTester tester) async {
     await tester.pump(const Duration(seconds: 1));
     if (importPath.evaluate().isNotEmpty) return;
   }
-  await _pumpUntilFound(tester, importPath,
-      timeout: const Duration(seconds: 15));
+  await _pumpUntilFound(
+    tester,
+    importPath,
+    timeout: const Duration(seconds: 15),
+  );
 }
 
 String _editorText(WidgetTester tester) {
@@ -145,8 +173,11 @@ Future<void> _pumpUntilFound(
   Finder finder, {
   Duration timeout = const Duration(seconds: 5),
 }) async {
-  await _pumpUntil(tester, () => finder.evaluate().isNotEmpty,
-      timeout: timeout);
+  await _pumpUntil(
+    tester,
+    () => finder.evaluate().isNotEmpty,
+    timeout: timeout,
+  );
 }
 
 Future<void> _pumpUntil(
