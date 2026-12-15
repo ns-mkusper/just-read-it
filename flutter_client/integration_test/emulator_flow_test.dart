@@ -66,6 +66,11 @@ void main() {
       'Motorola Male (Flite)',
     );
 
+    // The word highlight is sampled on frame ticks. The default test frame
+    // policy only draws pumped frames, so playback would stay on the first
+    // word and screenshots would show a stale frame. Let the app drive frames
+    // like the Flite timing tests do.
+    binding.framePolicy = LiveTestWidgetsFlutterBindingFramePolicy.fullyLive;
     await tester.tap(find.byKey(const Key('player.launch')).hitTestable());
     await _pumpUntilFound(
       tester,
@@ -94,20 +99,25 @@ void main() {
     String shownText(String key) =>
         tester.widget<Text>(find.byKey(Key(key))).data ?? '';
     var lastSeen = '';
-    await _pumpUntil(tester, () {
-      if (find.byKey(const Key('player.current_word')).evaluate().isEmpty) {
-        return false;
-      }
-      final word = shownText('player.current_word');
-      final seen = '${shownText('player.status')} | $word';
-      if (seen != lastSeen) {
-        lastSeen = seen;
-        debugPrint('JRI_SCREENSHOT_WAIT $seen');
-      }
-      return shownText('player.status').startsWith('Playing') &&
-          word.isNotEmpty &&
-          word != 'Reading: Simple';
-    }, timeout: const Duration(seconds: 60));
+    await _pumpUntil(
+      tester,
+      () {
+        if (find.byKey(const Key('player.current_word')).evaluate().isEmpty) {
+          return false;
+        }
+        final word = shownText('player.current_word');
+        final seen = '${shownText('player.status')} | $word';
+        if (seen != lastSeen) {
+          lastSeen = seen;
+          debugPrint('JRI_SCREENSHOT_WAIT $seen');
+        }
+        return shownText('player.status').startsWith('Playing') &&
+            word.isNotEmpty &&
+            word != 'Reading: Simple';
+      },
+      timeout: const Duration(seconds: 60),
+      describe: () => 'mid-playback frame; last seen: $lastSeen',
+    );
     await binding.takeScreenshot('02_player_playback');
 
     await tester.tap(find.byKey(const Key('player.stop')));
@@ -190,13 +200,17 @@ Future<void> _pumpUntil(
   WidgetTester tester,
   bool Function() condition, {
   Duration timeout = const Duration(seconds: 5),
+  String Function()? describe,
 }) async {
   final deadline = DateTime.now().add(timeout);
   while (DateTime.now().isBefore(deadline)) {
     await tester.pump(const Duration(milliseconds: 200));
     if (condition()) return;
   }
-  fail('Timed out waiting for emulator UI condition');
+  fail(
+    'Timed out waiting for emulator UI condition'
+    '${describe == null ? '' : ': ${describe()}'}',
+  );
 }
 
 void _expectEditorText(WidgetTester tester, Matcher matcher) {
