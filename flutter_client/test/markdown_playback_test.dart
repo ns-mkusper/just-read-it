@@ -666,6 +666,52 @@ void main() {
   });
 
   testWidgets(
+      'native source snapshots hold the word at a chunk end with no pause',
+      (tester) async {
+    // A paragraph split into several chunks has no inserted pause between
+    // them. The player reports the chunk's end position before it moves on,
+    // and that moment is not silence, so the highlight must not blink off.
+    final player = _NativePlayer();
+    final handler =
+        TtsAudioHandler(player: player, monotonicNow: () => Duration.zero);
+    final container = ProviderContainer(overrides: [
+      audioHandlerProvider.overrideWithValue(Future.value(handler)),
+    ]);
+    final doc = MarkdownDocument.parse('**hello** world');
+    final speech = container.read(ttsServiceProvider) as TtsService;
+    speech.attachSourceTimelineForTesting(
+      text: doc.speech,
+      chunks: [doc.speech],
+      durations: const [Duration(seconds: 2)],
+      timings: const [
+        [
+          SpokenWordTiming(
+            textStart: 0,
+            textEnd: 5,
+            start: Duration(milliseconds: 500),
+            end: Duration(milliseconds: 700),
+          )
+        ]
+      ],
+      handler: handler,
+      markdown: doc,
+      speechWindows: const [(start: Duration.zero, end: null)],
+    );
+    addTearDown(() {
+      container.dispose();
+      player.dispose();
+    });
+    player.move(const Duration(milliseconds: 500));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 20));
+    final held = container.read(currentMarkdownHighlightsProvider);
+    expect(held, isNotEmpty);
+    player.move(const Duration(seconds: 2));
+    await tester.pump(const Duration(milliseconds: 20));
+    expect(container.read(currentMarkdownHighlightsProvider), held);
+  });
+
+  testWidgets(
       'maps reported range, clears in silence and seeks only timed words',
       (tester) async {
     final player = _Player();
