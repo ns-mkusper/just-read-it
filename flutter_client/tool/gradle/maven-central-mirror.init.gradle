@@ -1,0 +1,51 @@
+// Resolve Maven Central artifacts from Google's mirror first.
+//
+// CI runners share IP addresses, and Maven Central often answers them with
+// HTTP 429. Gradle treats a 429 as a failure instead of trying the next
+// repository, so a fallback listed after Maven Central would never be used.
+// The mirror therefore goes first. An artifact it does not have returns 404,
+// and Gradle then tries the build's own repositories in their usual order.
+//
+// Installed into ~/.gradle/init.d by CI. Gradle also applies init scripts to
+// included builds, such as Flutter's own Gradle plugin build.
+import org.gradle.api.initialization.resolve.RepositoriesMode
+
+def mirrorUrl = 'https://maven-central.storage-download.googleapis.com/maven2/'
+
+def preferMirror = { RepositoryHandler repositories ->
+    if (repositories.findByName('MavenCentralMirror') != null) return
+    def mirror = repositories.maven {
+        name = 'MavenCentralMirror'
+        url = mirrorUrl
+    }
+    repositories.remove(mirror)
+    repositories.addFirst(mirror)
+}
+
+beforeSettings { settings ->
+    preferMirror(settings.pluginManagement.repositories)
+    settings.dependencyResolutionManagement {
+        preferMirror(repositories)
+    }
+}
+
+// Gradle uses the Plugin Portal only when no plugin repository is declared.
+// If the settings file declared none, the mirror alone would replace that
+// default, so add the portal back after it.
+settingsEvaluated { settings ->
+    def plugins = settings.pluginManagement.repositories
+    if (plugins.size() == 1 && plugins.findByName('MavenCentralMirror') != null) {
+        plugins.gradlePluginPortal()
+    }
+}
+
+allprojects { project ->
+    preferMirror(project.buildscript.repositories)
+    // Builds that prefer or require settings repositories reject project
+    // repositories. They already get the mirror from the settings above.
+    def mode = project.gradle.settings.dependencyResolutionManagement
+            .repositoriesMode.get()
+    if (mode == RepositoriesMode.PREFER_PROJECT) {
+        preferMirror(project.repositories)
+    }
+}
