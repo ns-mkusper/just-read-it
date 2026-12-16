@@ -244,6 +244,11 @@ jobs:
             flutter_client/android/**/gradle-wrapper.properties
             flutter_client/vendor/**/*.gradle*
             flutter_client/pubspec.lock
+      - name: Resolve Maven Central from Google's mirror
+        # Maven Central rate-limits shared CI runners with HTTP 429.
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cp tool/gradle/maven-central-mirror.init.gradle ~/.gradle/init.d/
       - name: Flutter pub get
         run: flutter pub get
       - name: Configure Android audio service

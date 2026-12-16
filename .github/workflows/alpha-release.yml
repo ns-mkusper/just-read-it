@@ -90,6 +90,13 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      - name: Resolve Maven Central from Google's mirror
+        if: steps.version.outputs.skip != 'true'
+        # Maven Central rate-limits shared CI runners with HTTP 429.
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cp flutter_client/tool/gradle/maven-central-mirror.init.gradle ~/.gradle/init.d/
+
       - name: Set up Rust Android target
         if: steps.version.outputs.skip != 'true'
         uses: dtolnay/rust-toolchain@stable
