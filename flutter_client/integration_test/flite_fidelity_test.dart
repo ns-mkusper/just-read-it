@@ -366,11 +366,13 @@ void main() {
         late final HighlightTraceSnapshot trace;
         late final SourcePositionSnapshot endpoint;
         try {
-          unawaited(handler.play());
-          await Future<void>.delayed(const Duration(milliseconds: 2600));
+          // Pause mid-word, never at a fixed delay. A fixed 2.6 s lands on
+          // the 3.9 s onset at 1.5x, where marker delivery and the pause
+          // race and the endpoint check fails by chance.
+          await _playThenPauseMidWord(
+              container, handler, firstChunk, initialRange, speed);
           // Audio plays until the pause takes effect, so the trace is read
           // after the paused endpoint, which bounds onset coverage.
-          await handler.pause();
           endpoint = await _waitForFreshSnapshot(handler);
           trace = handler.highlightTrace;
         } finally {
@@ -451,6 +453,9 @@ void main() {
           'JRI_FLITE_TRANSITION_TRACE reappearances=${transition.reappearances} '
           'blackouts=${transition.blackouts} source_unavailable=${transition.sourceUnavailable} source_gaps=${transition.sourceGaps} '
           'startup_unavailable=${transition.startupUnavailable}');
+      if (transition.errors.isNotEmpty) {
+        _dumpTrace('JRI_FLITE_TRANSITION', transitionTrace, transition.errors);
+      }
       expect(transition.errors, isEmpty, reason: transition.errors.join('\n'));
       expect(transition.samples.any((sample) => sample.chunkIndex == 1), isTrue,
           reason: 'The next chunk must display a reported source group');
@@ -466,6 +471,62 @@ void _expectSourceOnly(ProviderContainer container) {
   expect(container.read(wordCuesProvider), isEmpty,
       reason: 'Source-managed playback must not create estimated cues');
   expect(container.read(wordTimelineFallbackDurationProvider), Duration.zero);
+}
+
+/// Starts playback and pauses halfway between two onsets.
+///
+/// The pause waits until the highlight reaches a word at least four onsets
+/// after [startRange], so the tracking check still sees four transitions.
+/// Among the next few words it picks the widest gap, which gives the
+/// pause's own latency the most room before the next onset.
+Future<void> _playThenPauseMidWord(
+    ProviderContainer container,
+    TtsAudioHandler handler,
+    SourceTimingChunk chunk,
+    TextRange? startRange,
+    double speed) async {
+  final onsets = <({TextRange range, Duration start})>[];
+  for (final timing in chunk.timings) {
+    final range = _sourceRange(chunk, timing);
+    if (onsets.isNotEmpty && onsets.last.range == range) continue;
+    onsets.add((range: range, start: timing.start));
+  }
+  final first = onsets.indexWhere((onset) => onset.range == startRange);
+  expect(first, isNot(-1), reason: 'Playback must start on a timed word');
+  Duration gap(int i) => onsets[i + 1].start - onsets[i].start;
+  int? target;
+  for (var i = first + 4; i < onsets.length - 1 && i < first + 8; i++) {
+    if (target == null || gap(i) > gap(target)) target = i;
+  }
+  expect(target, isNotNull,
+      reason: 'The first chunk needs at least six timed words after the start');
+  final targetRange = onsets[target!].range;
+  unawaited(handler.play());
+  final waited = Stopwatch()..start();
+  while (container.read(currentSourceHighlightProvider) != targetRange) {
+    if (waited.elapsed > const Duration(seconds: 15)) {
+      fail('Highlight never reached $targetRange at ${speed}x');
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+  }
+  await Future<void>.delayed(
+      Duration(microseconds: (gap(target).inMicroseconds / 2 / speed).round()));
+  await handler.pause();
+}
+
+void _dumpTrace(String tag, HighlightTraceSnapshot trace, List<String> errors) {
+  for (final message in errors) {
+    debugPrintSynchronously('${tag}_ERROR $message');
+  }
+  for (final entry in trace.entries) {
+    debugPrintSynchronously('${tag}_TRACE '
+        'seq=${entry.sequence} tUs=${entry.time.inMicroseconds} '
+        'stage=${entry.stage} event=${entry.eventId} '
+        'reason=${entry.reason} index=${entry.index} '
+        'positionUs=${entry.position?.inMicroseconds} '
+        'nativePlaying=${entry.nativePlaying} '
+        'range=${entry.rangeStart}:${entry.rangeEnd}');
+  }
 }
 
 TextRange _sourceRange(SourceTimingChunk chunk, SpokenWordTiming timing) =>
