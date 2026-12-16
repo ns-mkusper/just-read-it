@@ -62,52 +62,28 @@ class FormattingModeControl extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final mode = ref.watch(markdownReadingModeProvider);
+    final formatted =
+        ref.watch(markdownReadingModeProvider) == MarkdownReadingMode.formatted;
     return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: InputDecorator(
-          decoration: const InputDecoration(
-            labelText: 'Formatting',
-            border: OutlineInputBorder(),
-            isDense: true,
-          ),
-          child: Semantics(
-            label: 'Formatting',
-            child: DropdownButtonHideUnderline(
-              child: DropdownButton<MarkdownReadingMode>(
-                key: const Key('markdown.reading_mode'),
-                value: mode,
-                isExpanded: true,
-                items: const [
-                  DropdownMenuItem(
-                    value: MarkdownReadingMode.formatted,
-                    child: Text('Read as formatted (default)'),
-                  ),
-                  DropdownMenuItem(
-                    value: MarkdownReadingMode.literal,
-                    child: Text('Read literally'),
-                  ),
-                ],
-                onChanged: (value) async {
-                  if (value == null) return;
-                  try {
-                    await ref
-                        .read(markdownReadingModeProvider.notifier)
-                        .setMode(value);
-                  } catch (_) {
-                    if (context.mounted) {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(
-                            content: Text('Could not save Formatting setting')),
-                      );
-                    }
-                  }
-                },
-              ),
-            ),
-          ),
-        ),
+      child: SwitchListTile(
+        key: const Key('markdown.reading_mode'),
+        title: const Text('Formatting'),
+        subtitle: Text(formatted ? 'Read as formatted' : 'Read literally'),
+        value: formatted,
+        onChanged: (value) async {
+          try {
+            await ref.read(markdownReadingModeProvider.notifier).setMode(value
+                ? MarkdownReadingMode.formatted
+                : MarkdownReadingMode.literal);
+          } catch (_) {
+            if (context.mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(
+                    content: Text('Could not save Formatting setting')),
+              );
+            }
+          }
+        },
       ),
     );
   }

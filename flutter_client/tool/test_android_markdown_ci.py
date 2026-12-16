@@ -97,6 +97,8 @@ class MarkdownCiTest(unittest.TestCase):
     def run_case(self, scenario):
         script = SCRIPT.read_text()
         section = script.split(START, 1)[1].split(END, 1)[0]
+        helper = 'drive_with_retry() {' + script.split(
+            'drive_with_retry() {', 1)[1].split('\n}\n', 1)[0] + '\n}\n'
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / 'build/screenshots').mkdir(parents=True)
@@ -109,6 +111,12 @@ class MarkdownCiTest(unittest.TestCase):
 import json, os, sys
 from pathlib import Path
 scenario = os.environ['SCENARIO']
+if scenario == 'flaky-once':
+    marker = Path('first-attempt-done')
+    if not marker.exists():
+        marker.write_text('1')
+        print('flaky first attempt')
+        sys.exit(1)
 phase = {'trace': {'enabled': True, 'dropped': 0, 'attributionErrors': []},
          'analysis': {'errors': [], 'offsetsMs': [1.0, 2.0, 3.0, 4.0],
                       'unavailable': 0, 'blackouts': 0, 'reappearances': 0}}
@@ -128,11 +136,13 @@ sys.exit(1 if scenario == 'driver-failure' else 0)
             flutter.chmod(0o755)
             env = dict(os.environ, PATH=f'{binary}:{os.environ["PATH"]}',
                        SCENARIO=scenario)
-            result = subprocess.run(['bash', '-c', 'set -euo pipefail\n' + section],
+            result = subprocess.run(['bash', '-c', 'set -euo pipefail\n' + helper + section],
                                     cwd=root, env=env, capture_output=True,
                                     text=True)
             log = (root / 'build/screenshots/flutter-run.log').read_text()
             saved = (root / 'build/screenshots/markdown-flite-timing-trace.json.txt').exists()
+            record = root / 'build/screenshots/timing-attempts.txt'
+            self.attempts = record.read_text() if record.exists() else ''
             return result.returncode, log, saved, result.stderr
 
     def test_success_requires_driver_and_valid_fresh_trace(self):
@@ -140,6 +150,14 @@ sys.exit(1 if scenario == 'driver-failure' else 0)
         self.assertEqual(status, 0)
         self.assertIn(MARKER, log)
         self.assertTrue(saved)
+
+    def test_one_driver_failure_is_retried_and_recorded(self):
+        status, log, saved, _ = self.run_case('flaky-once')
+        self.assertEqual(status, 0)
+        self.assertIn(MARKER, log)
+        self.assertTrue(saved)
+        self.assertEqual(self.attempts.count('status=1'), 1)
+        self.assertEqual(self.attempts.count('status=0'), 1)
 
     def test_failure_never_emits_success_marker(self):
         for scenario in ('driver-failure', 'stale', 'no-confirmation',

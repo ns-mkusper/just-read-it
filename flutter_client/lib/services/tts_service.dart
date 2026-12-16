@@ -241,8 +241,8 @@ class TtsService with WidgetsBindingObserver implements SpeechService {
     }).catchError((Object err) {
       debugPrint('Stop listener setup failed: $err');
     }));
-    _ref.listen<List<SourceTimingChunk>>(sourceTimingChunksProvider,
-        (_, next) => _forwardSourceOnsets(next));
+    _ref.listen<List<SourceTimingChunk>>(
+        sourceTimingChunksProvider, (_, next) => _forwardSourceOnsets(next));
     _ref.listen<bool>(playbackDesiredProvider, (previous, next) {
       final handler = _audioHandler;
       if (handler != null) {
@@ -275,6 +275,7 @@ class TtsService with WidgetsBindingObserver implements SpeechService {
         [for (final timing in chunk.timings) timing.start],
     ]);
   }
+
   TtsAudioHandler? _audioHandler;
   StreamSubscription<Duration>? _positionSub;
   StreamSubscription<SourcePositionEvent>? _sourcePositionSub;
@@ -308,7 +309,10 @@ class TtsService with WidgetsBindingObserver implements SpeechService {
   Future<void> _platformSynthesisTail = Future<void>.value();
   bool _markdownPiperUntimed = false;
   String? _markdownQueueFailureMessage;
-  List<({Duration start, Duration end})?> _markdownSpeechWindows = const [];
+  // Speech bounds inside each Markdown chunk's WAV. A null [end] means no
+  // pause follows the speech: the chunk's audio end is not silence, so the
+  // held word must survive until the next chunk's first onset.
+  List<({Duration start, Duration? end})?> _markdownSpeechWindows = const [];
   static const _androidTimingChannel =
       MethodChannel('just_read_it/android_tts_timing');
 
@@ -767,7 +771,12 @@ class TtsService with WidgetsBindingObserver implements SpeechService {
       final duration = prepared.duration;
       _markdownSpeechWindows[index] = duration == null
           ? null
-          : (start: prepared.speechStart, end: prepared.speechEnd!);
+          : (
+              start: prepared.speechStart,
+              end: segment.pauseAfter > Duration.zero
+                  ? prepared.speechEnd!
+                  : null,
+            );
       _updateSourceChunk(
           index, segment.text, duration ?? Duration.zero, prepared.timings);
       if (voice.backend == TtsEngineBackend.piper && index == 0) {
@@ -1639,8 +1648,10 @@ class TtsService with WidgetsBindingObserver implements SpeechService {
       final window = index >= 0 && index < _markdownSpeechWindows.length
           ? _markdownSpeechWindows[index]
           : null;
+      final windowEnd = window?.end;
       if (window != null &&
-          (position < window.start || position >= window.end)) {
+          (position < window.start ||
+              (windowEnd != null && position >= windowEnd))) {
         lastOnset = null;
         _setCurrentSourceHighlight(null, sourceEvent: sourceEvent);
         return;
@@ -1734,7 +1745,7 @@ class TtsService with WidgetsBindingObserver implements SpeechService {
     required List<List<SpokenWordTiming>> timings,
     required TtsAudioHandler handler,
     MarkdownDocument? markdown,
-    List<({Duration start, Duration end})?>? speechWindows,
+    List<({Duration start, Duration? end})?>? speechWindows,
   }) {
     _ref.read(markdownSessionProvider.notifier).state = markdown;
     _markdownSpeechWindows = speechWindows ?? const [];

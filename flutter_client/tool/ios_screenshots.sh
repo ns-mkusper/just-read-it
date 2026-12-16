@@ -124,8 +124,26 @@ with open(log_path, 'wb' if log_mode == 'write' else 'ab', buffering=0) as log:
     writer = threading.Thread(target=console_writer, daemon=True)
     writer.start()
 
+    # `flutter drive` can lose the app launch and then sit silent until the
+    # outer timeout (25 minutes). A healthy run connects about a minute after
+    # the Xcode build, so give up if no connection arrives within 5 minutes
+    # and let the caller's retry start right away.
+    launch_grace_seconds = int(os.environ.get('JRI_DRIVE_LAUNCH_GRACE_SECONDS', '300'))
+    build_done_at = None
+    connected = False
+    launch_failed = False
+    recent_output = b''
+
     def forward(chunk):
-        global console_truncated
+        global console_truncated, build_done_at, connected, launch_failed, recent_output
+        recent_output = (recent_output + chunk)[-4096:]
+        if build_done_at is None and b'Xcode build done' in recent_output:
+            build_done_at = time.monotonic()
+        if not connected and (b'VMServiceFlutterDriver: Connecting' in recent_output
+                              or b'Application failed to start' in recent_output):
+            connected = b'VMServiceFlutterDriver: Connecting' in recent_output
+            if not connected:
+                launch_failed = True
         log.write(chunk)
         try:
             output.put_nowait(chunk)
@@ -163,7 +181,15 @@ with open(log_path, 'wb' if log_mode == 'write' else 'ab', buffering=0) as log:
     while True:
         now = time.monotonic()
         proc.poll()  # Reap the leader so an empty group can disappear.
-        if stopping_at is None and (requested_stop or now >= deadline):
+        if (build_done_at is not None and not connected
+                and now - build_done_at >= launch_grace_seconds):
+            launch_failed = True
+        if stopping_at is None and launch_failed and not requested_stop and now < deadline:
+            result = 124
+            forward(b'JRI_FLUTTER_DRIVE_LAUNCH_FAILED: stopping early\n')
+            signal_group(signal.SIGTERM)
+            stopping_at = now
+        elif stopping_at is None and (requested_stop or now >= deadline):
             result = 143 if requested_stop else 124
             if not requested_stop:
                 message = f'JRI_FLUTTER_DRIVE_TIMEOUT_AFTER_SECONDS={timeout_seconds}\n'.encode()
