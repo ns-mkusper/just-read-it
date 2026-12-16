@@ -5,8 +5,8 @@
 The project focuses on making phone-based TTS useful in a passive, hands-free way: listening to long chat messages, AI responses, articles, book chapters, or other text while walking, commuting, cooking, or otherwise away from the screen. It is cross-platform for Android and iOS and prioritizes a high-quality playback and usability experience, including background control, responsive UI, fast startup, and session persistence.
 
 <p align="center">
-  <img src="docs/assets/android-editor-import.png" alt="Just Read It editor showing imported text and reading controls" width="320" />
-  <img src="docs/assets/android-player-playback.png" alt="Just Read It player showing synchronized highlighting and playback controls" width="320" />
+  <img src="docs/assets/android-editor-import.png" alt="Just Read It editor showing an imported Markdown document, the selected voice and the Read Aloud button" width="320" />
+  <img src="docs/assets/android-player-playback.png" alt="Just Read It player reading the document as formatted, with the current sentence shaded and the spoken word highlighted" width="320" />
 </p>
 
 ## Architecture

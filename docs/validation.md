@@ -115,6 +115,17 @@ That script validates the full mobile UX path:
 - captures a `background-android-home.png` proof screenshot when screenshot capture is available;
 - validates that no native plugin or AudioService binding errors appeared in logs.
 
+## README screenshots
+
+The two README images in `docs/assets/` come from a separate script. CI does not run it.
+
+```bash
+cd flutter_client
+bash tool/readme_screenshots.sh emulator-5554
+```
+
+The script runs `integration_test/readme_screenshots_test.dart` on an Android emulator or device. The test imports a short Markdown sample and starts playback. It waits until the highlight is in the middle of the second paragraph. The script captures the screen with `adb screencap` at each step, so the images show what is actually on the display. It also sets a fixed demo-mode status bar and hides the DEBUG banner.
+
 ## CI expectations
 
 The PR is considered mergeable only when all CI jobs pass:
